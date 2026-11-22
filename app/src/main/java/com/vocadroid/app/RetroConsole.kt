@@ -13,12 +13,9 @@ class RetroConsole(private val resources: Resources) {
     var voicebankBanner: Bitmap = createDefaultVoicebankArt()
 
     private val bgPaint = Paint().apply { color = Color.parseColor("#111117") }
-    private val borderPaint = Paint().apply { color = Color.parseColor("#30303E"); strokeWidth = 3f }
-    private val wheelRingPaint = Paint().apply { color = Color.parseColor("#2C2C36"); isAntiAlias = true }
-    private val wheelRedPaint = Paint().apply { color = Color.parseColor("#E63946"); isAntiAlias = true }
-    private val wheelRedActivePaint = Paint().apply { color = Color.parseColor("#FF5964"); isAntiAlias = true }
-    private val wheelIconPaint = Paint().apply { color = Color.WHITE; style = Paint.Style.FILL; isAntiAlias = true }
-    private val slotFramePaint = Paint().apply { color = Color.parseColor("#262632"); style = Paint.Style.STROKE; strokeWidth = 4f; isAntiAlias = true }
+    private val borderPaint = Paint().apply { color = Color.parseColor("#353545"); strokeWidth = 3f }
+    private val wheelIconPaint = Paint().apply { color = Color.parseColor("#F5F7FA"); style = Paint.Style.FILL; isAntiAlias = true }
+    private val slotFramePaint = Paint().apply { color = Color.parseColor("#3A3D48"); style = Paint.Style.STROKE; strokeWidth = 4f; isAntiAlias = true }
     private val lcdBgPaint = Paint().apply { color = Color.parseColor("#0B1618"); isAntiAlias = true }
     private val lcdTextPaint = Paint().apply {
         color = Color.parseColor("#48E5C2")
@@ -49,50 +46,102 @@ class RetroConsole(private val resources: Resources) {
         canvas.drawRect(0f, topY, viewWidth, viewHeight, bgPaint)
         canvas.drawLine(0f, topY, viewWidth, topY, borderPaint)
 
-        val padding = dpToPx(16f)
         val centerY = topY + heightPx / 2f
 
-        // 1. Rueda roja Play/Stop
-        val wheelRadius = dpToPx(34f)
-        val wheelCx = padding + wheelRadius + dpToPx(6f)
+        // 1. Rueda roja estilo hardware 2000s (bisel gris metálico + vidrio rojo oscuro brillante)
+        val wheelRadius = dpToPx(33f)
+        val outerBezelRadius = wheelRadius + dpToPx(7f)
+        val wheelCx = dpToPx(58f)
+
         redWheelBounds.set(
-            wheelCx - wheelRadius - dpToPx(8f),
-            centerY - wheelRadius - dpToPx(8f),
-            wheelCx + wheelRadius + dpToPx(8f),
-            centerY + wheelRadius + dpToPx(8f)
+            wheelCx - outerBezelRadius - dpToPx(6f),
+            centerY - outerBezelRadius - dpToPx(6f),
+            wheelCx + outerBezelRadius + dpToPx(6f),
+            centerY + outerBezelRadius + dpToPx(6f)
         )
 
-        canvas.drawCircle(wheelCx, centerY, wheelRadius + dpToPx(5f), wheelRingPaint)
-        canvas.drawCircle(wheelCx, centerY, wheelRadius, if (isPlaying) wheelRedActivePaint else wheelRedPaint)
+        // Bisel exterior gris metálico con luz superior y sombra inferior
+        val bezelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                wheelCx, centerY - outerBezelRadius,
+                wheelCx, centerY + outerBezelRadius,
+                intArrayOf(Color.parseColor("#C2C6D0"), Color.parseColor("#6E7380"), Color.parseColor("#2E3138")),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawCircle(wheelCx, centerY, outerBezelRadius, bezelPaint)
 
-        val iconSize = dpToPx(12f)
+        // Ranura oscura interior entre el aro gris y el botón
+        val innerWellPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#141519") }
+        canvas.drawCircle(wheelCx, centerY, wheelRadius + dpToPx(2f), innerWellPaint)
+
+        // Cuerpo circular rojo oscuro profundo (degradado radial)
+        val redBasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                wheelCx, centerY - wheelRadius * 0.25f,
+                wheelRadius * 1.15f,
+                if (isPlaying)
+                    intArrayOf(Color.parseColor("#E62E3D"), Color.parseColor("#7A0A14"), Color.parseColor("#380207"))
+                else
+                    intArrayOf(Color.parseColor("#B81D2A"), Color.parseColor("#5E0710"), Color.parseColor("#290105")),
+                floatArrayOf(0f, 0.65f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawCircle(wheelCx, centerY, wheelRadius, redBasePaint)
+
+        // Reflejo curvo blanco superior tipo cristal/plástico 2000s
+        canvas.save()
+        val clipCircle = Path().apply { addCircle(wheelCx, centerY, wheelRadius - dpToPx(1.5f), Path.Direction.CW) }
+        canvas.clipPath(clipCircle)
+
+        val glossRect = RectF(
+            wheelCx - wheelRadius * 0.85f,
+            centerY - wheelRadius * 0.96f,
+            wheelCx + wheelRadius * 0.85f,
+            centerY + wheelRadius * 0.08f
+        )
+        val glossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                wheelCx, glossRect.top,
+                wheelCx, glossRect.bottom,
+                intArrayOf(Color.parseColor("#B3FFFFFF"), Color.parseColor("#14FFFFFF")),
+                null,
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawOval(glossRect, glossPaint)
+        canvas.restore()
+
+        // Icono blanco Play / Stop con sutil sombra
+        val iconSize = dpToPx(11f)
         if (isPlaying) {
             canvas.drawRect(wheelCx - iconSize, centerY - iconSize, wheelCx + iconSize, centerY + iconSize, wheelIconPaint)
         } else {
             val tri = Path().apply {
-                moveTo(wheelCx - iconSize * 0.7f, centerY - iconSize)
+                moveTo(wheelCx - iconSize * 0.65f, centerY - iconSize)
                 lineTo(wheelCx + iconSize * 1.1f, centerY)
-                lineTo(wheelCx - iconSize * 0.7f, centerY + iconSize)
+                lineTo(wheelCx - iconSize * 0.65f, centerY + iconSize)
                 close()
             }
             canvas.drawPath(tri, wheelIconPaint)
         }
 
         // 2. Ranura horizontal (~3cm x 1cm) para imagen del Voicebank
-        val slotW = dpToPx(185f)
+        val slotLeft = wheelCx + outerBezelRadius + dpToPx(22f)
+        val slotW = (viewWidth - slotLeft - dpToPx(18f)).coerceAtMost(dpToPx(210f))
         val slotH = dpToPx(58f)
         val lcdH = dpToPx(26f)
         val gapBetween = dpToPx(8f)
 
         val totalBlockH = slotH + gapBetween + lcdH
-        val slotLeft = wheelCx + wheelRadius + dpToPx(24f)
         val slotTop = topY + (heightPx - totalBlockH) / 2f
         val slotRect = RectF(slotLeft, slotTop, slotLeft + slotW, slotTop + slotH)
 
         canvas.save()
         val slotPath = Path().apply { addRoundRect(slotRect, dpToPx(8f), dpToPx(8f), Path.Direction.CW) }
         canvas.clipPath(slotPath)
-        // Recorte centrado estilo "centerCrop" para que el retrato no se deforme
         drawCenterCropBitmap(canvas, voicebankBanner, slotRect)
         canvas.restore()
         canvas.drawRoundRect(slotRect, dpToPx(8f), dpToPx(8f), slotFramePaint)
