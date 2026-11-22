@@ -9,7 +9,7 @@ class RetroConsole(private val resources: Resources) {
     val redWheelBounds = RectF()
 
     var marqueeOffset = 0f
-    var voicebankName = "VOCADROID // MIKU-01 CV-VC [44.1kHz]"
+    var voicebankName = "VOCADROID // SIN VOICEBANK [TOCA ≡]"
     var voicebankBanner: Bitmap = createDefaultVoicebankArt()
 
     private val bgPaint = Paint().apply { color = Color.parseColor("#111117") }
@@ -26,6 +26,14 @@ class RetroConsole(private val resources: Resources) {
         typeface = Typeface.MONOSPACE
         isFakeBoldText = true
         isAntiAlias = true
+    }
+
+    fun applyVoicebank(info: VoicebankInfo) {
+        voicebankName = info.name
+        marqueeOffset = 0f
+        if (info.banner != null) {
+            voicebankBanner = info.banner
+        }
     }
 
     fun updateAnimation(dt: Float) {
@@ -84,7 +92,8 @@ class RetroConsole(private val resources: Resources) {
         canvas.save()
         val slotPath = Path().apply { addRoundRect(slotRect, dpToPx(8f), dpToPx(8f), Path.Direction.CW) }
         canvas.clipPath(slotPath)
-        canvas.drawBitmap(voicebankBanner, null, slotRect, null)
+        // Recorte centrado estilo "centerCrop" para que el retrato no se deforme
+        drawCenterCropBitmap(canvas, voicebankBanner, slotRect)
         canvas.restore()
         canvas.drawRoundRect(slotRect, dpToPx(8f), dpToPx(8f), slotFramePaint)
 
@@ -106,6 +115,15 @@ class RetroConsole(private val resources: Resources) {
         canvas.restore()
     }
 
+    private fun drawCenterCropBitmap(canvas: Canvas, bmp: Bitmap, dst: RectF) {
+        val scale = maxOf(dst.width() / bmp.width, dst.height() / bmp.height)
+        val w = bmp.width * scale
+        val h = bmp.height * scale
+        val left = dst.centerX() - w / 2f
+        val top = dst.centerY() - h / 2f
+        canvas.drawBitmap(bmp, null, RectF(left, top, left + w, top + h), Paint(Paint.FILTER_BITMAP_FLAG))
+    }
+
     private fun createDefaultVoicebankArt(): Bitmap {
         val w = 400
         val h = 130
@@ -118,18 +136,6 @@ class RetroConsole(private val resources: Resources) {
             Shader.TileMode.CLAMP
         )
         c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), Paint().apply { shader = grad })
-
-        val eyePaint = Paint().apply { color = Color.parseColor("#E8FFFF"); isAntiAlias = true }
-        c.drawRoundRect(RectF(65f, 42f, 135f, 74f), 18f, 18f, eyePaint)
-        c.drawRoundRect(RectF(175f, 42f, 245f, 74f), 18f, 18f, eyePaint)
-
-        val tagPaint = Paint().apply {
-            color = Color.parseColor("#990B1618")
-            textSize = 26f
-            isFakeBoldText = true
-            isAntiAlias = true
-        }
-        c.drawText("VB-01", 285f, 82f, tagPaint)
         return bmp
     }
 

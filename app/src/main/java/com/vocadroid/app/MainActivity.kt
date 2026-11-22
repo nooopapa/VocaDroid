@@ -1,27 +1,58 @@
 package com.vocadroid.app
 
 import android.content.Context
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
+import android.graphics.*
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import kotlin.math.abs
 import kotlin.math.max
 
 class MainActivity : AppCompatActivity() {
+    private lateinit var pianoRollView: PianoRollView
+
+    private val pickZipLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            Toast.makeText(this, "Extrayendo voicebank...", Toast.LENGTH_SHORT).show()
+            Thread {
+                val info = VoicebankManager.importZip(this, uri)
+                runOnUiThread {
+                    if (info != null) {
+                        pianoRollView.setVoicebank(info)
+                        Toast.makeText(this, "Cargado: ${info.name}", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this, "No se pudo leer el ZIP", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.start()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(PianoRollView(this))
+        pianoRollView = PianoRollView(this) {
+            pickZipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
+        }
+        setContentView(pianoRollView)
+
+        // Si ya habías importado un voicebank antes, lo recarga automáticamente al abrir la app
+        VoicebankManager.loadCurrentVoicebank(this)?.let {
+            pianoRollView.setVoicebank(it)
+        }
     }
 }
 
-class PianoRollView(context: Context) : View(context) {
+class PianoRollView(
+    context: Context,
+    private val onImportVoicebankClick: () -> Unit
+) : View(context) {
     private val notesCount = 24
     private val stepsCount = 64
     private val baseKeyWidth = 130f
@@ -34,6 +65,12 @@ class PianoRollView(context: Context) : View(context) {
 
     private val retroConsole = RetroConsole(resources)
     private val pianoAreaHeight get() = max(200f, height - retroConsole.heightPx)
+
+    // Estado del menú plegable de "tres rayitas" arriba a la derecha
+    private var isMenuExpanded = false
+    private val menuButtonRect = RectF()
+    private val menuPanelRect = RectF()
+    private val importBtnRect = RectF()
 
     private var scrollX = 0f
     private var scrollY = 0f
@@ -60,6 +97,14 @@ class PianoRollView(context: Context) : View(context) {
     private val keyTextPaint = Paint().apply { color = Color.BLACK; textSize = 26f; isAntiAlias = true }
     private val lockBadgePaint = Paint().apply { color = Color.parseColor("#CC39C5BB"); isAntiAlias = true }
     private val lockTextPaint = Paint().apply { color = Color.BLACK; textSize = 28f; isFakeBoldText = true; isAntiAlias = true }
+
+    // Pinceles menú hamburguesa plegable
+    private val menuBgPaint = Paint().apply { color = Color.parseColor("#E616161F"); isAntiAlias = true }
+    private val menuStrokePaint = Paint().apply { color = Color.parseColor("#39C5BB"); style = Paint.Style.STROKE; strokeWidth = 3f; isAntiAlias = true }
+    private val menuLinePaint = Paint().apply { color = Color.WHITE; strokeWidth = 5f; strokeCap = Paint.Cap.ROUND; isAntiAlias = true }
+    private val menuItemBgPaint = Paint().apply { color = Color.parseColor("#2639C5BB"); isAntiAlias = true }
+    private val menuTitlePaint = Paint().apply { color = Color.parseColor("#48E5C2"); textSize = spToPx(13f); isFakeBoldText = true; isAntiAlias = true }
+    private val menuSubPaint = Paint().apply { color = Color.parseColor("#B0B0C0"); textSize = spToPx(11f); isAntiAlias = true }
 
     private val frameHandler = Handler(Looper.getMainLooper())
     private var lastFrameTime = System.nanoTime()
@@ -92,6 +137,11 @@ class PianoRollView(context: Context) : View(context) {
             invalidate()
             frameHandler.postDelayed(this, 16L)
         }
+    }
+
+    fun setVoicebank(info: VoicebankInfo) {
+        retroConsole.applyVoicebank(info)
+        invalidate()
     }
 
     override fun onAttachedToWindow() {
@@ -180,29 +230,99 @@ class PianoRollView(context: Context) : View(context) {
         }
         canvas.restore()
 
+        drawTopMenu(canvas)
+
         if (gestureLocked) {
-            val badgeW = 290f
-            val badgeH = 56f
-            val left = width - badgeW - 24f
-            canvas.drawRoundRect(left, 24f, width - 24f, 24f + badgeH, 16f, 16f, lockBadgePaint)
-            canvas.drawText("ZOOM (${String.format("%.1f", scaleFactor)}x)", left + 28f, 62f, lockTextPaint)
+            val badgeW = 250f
+            val badgeH = 52f
+            val left = menuButtonRect.left - badgeW - 16f
+            canvas.drawRoundRect(left, 24f, menuButtonRect.left - 16f, 24f + badgeH, 16f, 16f, lockBadgePaint)
+            canvas.drawText("ZOOM (${String.format("%.1f", scaleFactor)}x)", left + 22f, 58f, lockTextPaint)
         }
         canvas.restore()
 
         retroConsole.draw(canvas, pianoAreaHeight, width.toFloat(), height.toFloat(), isPlaying)
     }
 
+    private fun drawTopMenu(canvas: Canvas) {
+        val margin = dpToPx(12f)
+        val btnSize = dpToPx(42f)
+        menuButtonRect.set(width - margin - btnSize, margin, width - margin, margin + btnSize)
+
+        // Botón compacto de "tres rayitas"
+        canvas.drawRoundRect(menuButtonRect, dpToPx(10f), dpToPx(10f), menuBgPaint)
+        canvas.drawRoundRect(menuButtonRect, dpToPx(10f), dpToPx(10f), menuStrokePaint)
+
+        val cx = menuButtonRect.centerX()
+        val cy = menuButtonRect.centerY()
+        val halfW = dpToPx(10f)
+        val offsetY = dpToPx(6f)
+        canvas.drawLine(cx - halfW, cy - offsetY, cx + halfW, cy - offsetY, menuLinePaint)
+        canvas.drawLine(cx - halfW, cy, cx + halfW, cy, menuLinePaint)
+        canvas.drawLine(cx - halfW, cy + offsetY, cx + halfW, cy + offsetY, menuLinePaint)
+
+        // Panel desplegable de parámetros cuando está abierto
+        if (isMenuExpanded) {
+            val panelW = dpToPx(240f)
+            val panelH = dpToPx(125f)
+            val panelTop = menuButtonRect.bottom + dpToPx(8f)
+            menuPanelRect.set(width - margin - panelW, panelTop, width - margin, panelTop + panelH)
+
+            canvas.drawRoundRect(menuPanelRect, dpToPx(12f), dpToPx(12f), menuBgPaint)
+            canvas.drawRoundRect(menuPanelRect, dpToPx(12f), dpToPx(12f), menuStrokePaint)
+
+            val pad = dpToPx(12f)
+            canvas.drawText("PARÁMETROS", menuPanelRect.left + pad, menuPanelRect.top + dpToPx(24f), menuTitlePaint)
+
+            importBtnRect.set(
+                menuPanelRect.left + pad,
+                menuPanelRect.top + dpToPx(36f),
+                menuPanelRect.right - pad,
+                menuPanelRect.bottom - pad
+            )
+            canvas.drawRoundRect(importBtnRect, dpToPx(8f), dpToPx(8f), menuItemBgPaint)
+            canvas.drawRoundRect(importBtnRect, dpToPx(8f), dpToPx(8f), menuStrokePaint)
+
+            canvas.drawText("+ Importar Voicebank (.zip)", importBtnRect.left + dpToPx(10f), importBtnRect.top + dpToPx(28f), menuTitlePaint)
+            canvas.drawText("Extrae imagen y nombre al deck", importBtnRect.left + dpToPx(10f), importBtnRect.top + dpToPx(50f), menuSubPaint)
+        }
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN && event.y >= pianoAreaHeight) {
-            if (retroConsole.redWheelBounds.contains(event.x, event.y)) {
-                isPlaying = !isPlaying
-                if (isPlaying) lastPlayedStepInt = -1
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            // 1. Toque en el botón de "tres rayitas"
+            if (menuButtonRect.contains(event.x, event.y)) {
+                isMenuExpanded = !isMenuExpanded
                 invalidate()
+                return true
             }
-            return true
+            // 2. Toque dentro del menú desplegado
+            if (isMenuExpanded) {
+                if (importBtnRect.contains(event.x, event.y)) {
+                    isMenuExpanded = false
+                    invalidate()
+                    onImportVoicebankClick()
+                    return true
+                } else if (!menuPanelRect.contains(event.x, event.y)) {
+                    // Tocar fuera del menú lo encoge automáticamente
+                    isMenuExpanded = false
+                    invalidate()
+                    return true
+                }
+                return true
+            }
+            // 3. Toque en la consola inferior
+            if (event.y >= pianoAreaHeight) {
+                if (retroConsole.redWheelBounds.contains(event.x, event.y)) {
+                    isPlaying = !isPlaying
+                    if (isPlaying) lastPlayedStepInt = -1
+                    invalidate()
+                }
+                return true
+            }
         }
 
-        if (event.y >= pianoAreaHeight && !isDragging && !gestureLocked) {
+        if (isMenuExpanded || (event.y >= pianoAreaHeight && !isDragging && !gestureLocked)) {
             return true
         }
 
@@ -267,4 +387,10 @@ class PianoRollView(context: Context) : View(context) {
         }
         return super.onTouchEvent(event)
     }
+
+    private fun dpToPx(dp: Float): Float =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, resources.displayMetrics)
+
+    private fun spToPx(sp: Float): Float =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, resources.displayMetrics)
 }
