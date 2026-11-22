@@ -62,6 +62,7 @@ class PianoRollView(
     private val cellWidth get() = baseCellWidth * scaleFactor
     private val cellHeight get() = baseCellHeight * scaleFactor
 
+    private val editor = PianoRollEditor(notesCount, stepsCount)
     private val retroConsole = RetroConsole(resources)
     private val pianoAreaHeight get() = max(200f, height - retroConsole.heightPx)
 
@@ -77,7 +78,6 @@ class PianoRollView(
     private var isDragging = false
     private var gestureLocked = false
 
-    // Control táctil del teclado vertical izquierdo
     private var isTouchingPianoKeys = false
     private var activeKeyRow = -1
 
@@ -86,7 +86,6 @@ class PianoRollView(
     private var lastPlayedStepInt = -1
     private val bpm = 130f
 
-    private val placedNotes = mutableListOf<NoteBlock>()
     private val noteNames = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
     private val bgPaint = Paint().apply { color = Color.parseColor("#181820") }
@@ -94,9 +93,21 @@ class PianoRollView(
     private val whiteKeyPaint = Paint().apply { color = Color.parseColor("#E8E8F0") }
     private val blackKeyPaint = Paint().apply { color = Color.parseColor("#22222A") }
     private val activeKeyPaint = Paint().apply { color = Color.parseColor("#39C5BB") }
+
     private val notePaint = Paint().apply { color = Color.parseColor("#39C5BB"); isAntiAlias = true }
+    private val noteResizingPaint = Paint().apply { color = Color.parseColor("#5EF2E8"); isAntiAlias = true }
+    private val noteWarningPaint = Paint().apply { color = Color.parseColor("#D8FFFC"); isAntiAlias = true }
+    private val noteWarningBorderPaint = Paint().apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 4f
+        isAntiAlias = true
+    }
+    private val resizeHandlePaint = Paint().apply { color = Color.parseColor("#B3FFFFFF"); isAntiAlias = true }
+
     private val playheadPaint = Paint().apply { color = Color.parseColor("#FF4B5C"); strokeWidth = 4f }
     private val textPaint = Paint().apply { color = Color.WHITE; textSize = 30f; isAntiAlias = true }
+    private val textDarkPaint = Paint().apply { color = Color.parseColor("#111117"); textSize = 30f; isFakeBoldText = true; isAntiAlias = true }
     private val keyTextPaint = Paint().apply { color = Color.BLACK; textSize = 26f; isAntiAlias = true }
     private val lockBadgePaint = Paint().apply { color = Color.parseColor("#CC39C5BB"); isAntiAlias = true }
     private val lockTextPaint = Paint().apply { color = Color.BLACK; textSize = 28f; isFakeBoldText = true; isAntiAlias = true }
@@ -118,6 +129,7 @@ class PianoRollView(
             lastFrameTime = now
 
             retroConsole.updateAnimation(dt)
+            editor.updateTimers()
 
             if (isPlaying) {
                 val stepsPerSec = (bpm / 60f) * 4f
@@ -126,7 +138,7 @@ class PianoRollView(
                 if (currentStepInt != lastPlayedStepInt) {
                     lastPlayedStepInt = currentStepInt
                     val stepDurationSec = (60.0 / bpm) / 4.0
-                    placedNotes.filter { it.step == currentStepInt }.forEach { note ->
+                    editor.placedNotes.filter { it.step == currentStepInt }.forEach { note ->
                         SynthEngine.playNoteTone(72 - note.pitchIndex, stepDurationSec * note.length)
                     }
                 }
@@ -161,6 +173,7 @@ class PianoRollView(
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
             gestureLocked = true
             isDragging = true
+            editor.endResize()
             isTouchingPianoKeys = false
             activeKeyRow = -1
             return true
@@ -204,14 +217,40 @@ class PianoRollView(
             canvas.drawLine(x, 0f, x, notesCount * cellHeight, gridPaint)
         }
 
-        textPaint.textSize = (28f * scaleFactor).coerceIn(18f, 42f)
-        for (note in placedNotes) {
+        val currentTextSize = (28f * scaleFactor).coerceIn(18f, 42f)
+        textPaint.textSize = currentTextSize
+        textDarkPaint.textSize = currentTextSize
+
+        for (note in editor.placedNotes) {
             val left = note.step * cellWidth + 3f
             val top = note.pitchIndex * cellHeight + 3f
             val right = (note.step + note.length) * cellWidth - 3f
             val bottom = (note.pitchIndex + 1) * cellHeight - 3f
-            canvas.drawRoundRect(left, top, right, bottom, 10f, 10f, notePaint)
-            canvas.drawText(note.lyric, left + 12f, bottom - cellHeight * 0.28f, textPaint)
+
+            val isWarning = editor.isNoteInWarningState(note)
+            val paint = when {
+                isWarning -> noteWarningPaint
+                note === editor.resizingNote -> noteResizingPaint
+                else -> notePaint
+            }
+            canvas.drawRoundRect(left, top, right, bottom, 10f, 10f, paint)
+            if (isWarning) {
+                canvas.drawRoundRect(left, top, right, bottom, 10f, 10f, noteWarningBorderPaint)
+            }
+
+            val handleWidth = (12f * scaleFactor).coerceIn(8f, 18f)
+            canvas.drawRoundRect(
+                right - handleWidth - 4f,
+                top + 8f,
+                right - 4f,
+                bottom - 8f,
+                4f,
+                4f,
+                resizeHandlePaint
+            )
+
+            val labelPaint = if (isWarning) textDarkPaint else textPaint
+            canvas.drawText(note.lyric, left + 12f, bottom - cellHeight * 0.28f, labelPaint)
         }
 
         if (isPlaying || playheadStep > 0f) {
@@ -220,7 +259,6 @@ class PianoRollView(
         }
         canvas.restore()
 
-        // Teclado vertical izquierdo interactivo
         canvas.save()
         canvas.translate(0f, -scrollY)
         keyTextPaint.textSize = (24f * scaleFactor).coerceIn(16f, 34f)
@@ -334,21 +372,39 @@ class PianoRollView(
                 }
                 return true
             }
-            // Si toca el teclado vertical izquierdo (x <= baseKeyWidth)
             if (event.x <= baseKeyWidth && event.y < pianoAreaHeight) {
                 isTouchingPianoKeys = true
                 triggerPianoKeyAt(event.y)
                 return true
             }
+            if (event.x > baseKeyWidth && event.y < pianoAreaHeight) {
+                val worldX = event.x - baseKeyWidth + scrollX
+                val row = ((event.y + scrollY) / cellHeight).toInt()
+                if (editor.tryStartResize(row, worldX, cellWidth, dpToPx(22f))) {
+                    invalidate()
+                    return true
+                }
+            }
+        }
+
+        if (editor.resizingNote != null) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val worldX = event.x - baseKeyWidth + scrollX
+                    editor.updateResize(worldX, cellWidth)
+                    invalidate()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    editor.endResize()
+                    invalidate()
+                }
+            }
+            return true
         }
 
         if (isTouchingPianoKeys) {
             when (event.actionMasked) {
-                MotionEvent.ACTION_MOVE -> {
-                    if (event.y < pianoAreaHeight) {
-                        triggerPianoKeyAt(event.y)
-                    }
-                }
+                MotionEvent.ACTION_MOVE -> if (event.y < pianoAreaHeight) triggerPianoKeyAt(event.y)
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     isTouchingPianoKeys = false
                     activeKeyRow = -1
@@ -358,9 +414,7 @@ class PianoRollView(
             return true
         }
 
-        if (isMenuExpanded || (event.y >= pianoAreaHeight && !isDragging && !gestureLocked)) {
-            return true
-        }
+        if (isMenuExpanded || (event.y >= pianoAreaHeight && !isDragging && !gestureLocked)) return true
 
         scaleDetector.onTouchEvent(event)
 
@@ -404,16 +458,10 @@ class PianoRollView(
                 if (!isDragging && !gestureLocked && event.x > baseKeyWidth && event.y < pianoAreaHeight) {
                     val col = ((event.x - baseKeyWidth + scrollX) / cellWidth).toInt()
                     val row = ((event.y + scrollY) / cellHeight).toInt()
-                    if (row in 0 until notesCount && col in 0 until stepsCount) {
-                        val existing = placedNotes.find { it.pitchIndex == row && col in it.step until (it.step + it.length) }
-                        if (existing != null) {
-                            placedNotes.remove(existing)
-                        } else {
-                            placedNotes.add(NoteBlock(row, col))
-                            SynthEngine.playNoteTone(72 - row, 0.25)
-                        }
-                        invalidate()
+                    editor.handleCellTap(row, col)?.let { midiNote ->
+                        SynthEngine.playNoteTone(midiNote, 0.25)
                     }
+                    invalidate()
                 }
                 isDragging = false
                 gestureLocked = false
