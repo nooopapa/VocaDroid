@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import com.github.junrar.Archive
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.charset.Charset
@@ -16,13 +17,43 @@ data class VoicebankInfo(
 )
 
 object VoicebankManager {
-    fun importZip(context: Context, zipUri: Uri): VoicebankInfo? {
+    fun importArchive(context: Context, archiveUri: Uri): VoicebankInfo? {
         val targetDir = File(context.filesDir, "active_voicebank")
         if (targetDir.exists()) targetDir.deleteRecursively()
         targetDir.mkdirs()
 
-        context.contentResolver.openInputStream(zipUri)?.use { input ->
-            ZipInputStream(input).use { zis ->
+        val tempFile = File(context.cacheDir, "temp_voicebank_import")
+        context.contentResolver.openInputStream(archiveUri)?.use { input ->
+            FileOutputStream(tempFile).use { output -> input.copyTo(output) }
+        } ?: return null
+
+        val isRar = isRarSignature(tempFile)
+        val extracted = if (isRar) {
+            extractRar(tempFile, targetDir)
+        } else {
+            extractZip(tempFile, targetDir)
+        }
+        tempFile.delete()
+
+        if (!extracted) return null
+        return loadCurrentVoicebank(context)
+    }
+
+    private fun isRarSignature(file: File): Boolean {
+        if (file.length() < 4) return false
+        val header = ByteArray(4)
+        file.inputStream().use { it.read(header) }
+        // Firma mágica "Rar!" (0x52 0x61 0x72 0x21)
+        return header[0] == 0x52.toByte() &&
+               header[1] == 0x61.toByte() &&
+               header[2] == 0x72.toByte() &&
+               header[3] == 0x21.toByte()
+    }
+
+    private fun extractZip(zipFile: File, targetDir: File): Boolean {
+        return try {
+            var count = 0
+            ZipInputStream(zipFile.inputStream()).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
                     val outFile = File(targetDir, entry.name)
@@ -32,22 +63,49 @@ object VoicebankManager {
                         } else {
                             outFile.parentFile?.mkdirs()
                             FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
+                            count++
                         }
                     }
                     zis.closeEntry()
                     entry = zis.nextEntry
                 }
             }
-        } ?: return null
+            count > 0
+        } catch (_: Exception) {
+            false
+        }
+    }
 
-        return loadCurrentVoicebank(context)
+    private fun extractRar(rarFile: File, targetDir: File): Boolean {
+        return try {
+            var count = 0
+            Archive(rarFile).use { archive ->
+                var fh = archive.nextFileHeader()
+                while (fh != null) {
+                    val cleanName = (fh.fileNameW.ifBlank { fh.fileNameString }).replace("\\", "/")
+                    val outFile = File(targetDir, cleanName)
+                    if (outFile.canonicalPath.startsWith(targetDir.canonicalPath)) {
+                        if (fh.isDirectory) {
+                            outFile.mkdirs()
+                        } else {
+                            outFile.parentFile?.mkdirs()
+                            FileOutputStream(outFile).use { fos -> archive.extractFile(fh, fos) }
+                            count++
+                        }
+                    }
+                    fh = archive.nextFileHeader()
+                }
+            }
+            count > 0
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun loadCurrentVoicebank(context: Context): VoicebankInfo? {
         val targetDir = File(context.filesDir, "active_voicebank")
         if (!targetDir.exists()) return null
 
-        // Busca character.txt incluso si el ZIP traía una subcarpeta raíz
         val charFile = targetDir.walkTopDown().firstOrNull {
             it.isFile && it.name.equals("character.txt", ignoreCase = true)
         }
@@ -58,7 +116,6 @@ object VoicebankManager {
 
         if (charFile != null) {
             val rawBytes = charFile.readBytes()
-            // Soporta UTF-8 y Shift-JIS (muy común en voicebanks UTAU japoneses)
             val text = try {
                 String(rawBytes, Charset.forName("Shift_JIS"))
             } catch (_: Exception) {
@@ -76,7 +133,6 @@ object VoicebankManager {
             }
         }
 
-        // Busca la imagen declarada en character.txt o cualquier .bmp/.png/.jpg del paquete
         val imgFile = (imageRelPath?.let { File(rootFolder, it) }?.takeIf { it.exists() })
             ?: rootFolder.walkTopDown().firstOrNull {
                 it.isFile && it.extension.lowercase() in listOf("bmp", "png", "jpg", "jpeg")

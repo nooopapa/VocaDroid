@@ -22,7 +22,7 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) {
             Toast.makeText(this, "Extrayendo voicebank...", Toast.LENGTH_SHORT).show()
             Thread {
-                val info = VoicebankManager.importZip(this, uri)
+                val info = VoicebankManager.importArchive(this, uri)
                 runOnUiThread {
                     if (info != null) {
                         pianoRollView.setVoicebank(info)
