@@ -22,13 +22,13 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) {
             Toast.makeText(this, "Extrayendo voicebank...", Toast.LENGTH_SHORT).show()
             Thread {
-                val info = VoicebankManager.importArchive(this, uri)
+                val (info, statusMsg) = VoicebankManager.importArchive(this, uri)
                 runOnUiThread {
                     if (info != null) {
                         pianoRollView.setVoicebank(info)
-                        Toast.makeText(this, "Cargado: ${info.name}", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "${info.name} ($statusMsg)", Toast.LENGTH_LONG).show()
                     } else {
-                        Toast.makeText(this, "No se pudo leer el archivo", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, statusMsg, Toast.LENGTH_LONG).show()
                     }
                 }
             }.start()
@@ -139,7 +139,7 @@ class PianoRollView(
                     lastPlayedStepInt = currentStepInt
                     val stepDurationSec = (60.0 / bpm) / 4.0
                     editor.placedNotes.filter { it.step == currentStepInt }.forEach { note ->
-                        SynthEngine.playNoteTone(72 - note.pitchIndex, stepDurationSec * note.length)
+                        SynthEngine.playNoteTone(72 - note.pitchIndex, stepDurationSec * note.length, note.lyric)
                     }
                 }
                 if (playheadStep >= stepsCount) {
@@ -155,6 +155,7 @@ class PianoRollView(
 
     fun setVoicebank(info: VoicebankInfo) {
         retroConsole.applyVoicebank(info)
+        SynthEngine.setVoicebank(info)
         invalidate()
     }
 

@@ -25,7 +25,7 @@ android {
 }
 
 dependencies {
-    implementation("com.github.junrar:junrar:7.5.5")
+    implementation("com.github.omicronapps:7-Zip-JBinding-4Android:Release-16.02-2.02")
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.6.1")
 }

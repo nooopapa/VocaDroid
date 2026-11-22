@@ -4,101 +4,98 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
-import com.github.junrar.Archive
+import net.sf.sevenzipjbinding.ExtractAskMode
+import net.sf.sevenzipjbinding.ExtractOperationResult
+import net.sf.sevenzipjbinding.IArchiveExtractCallback
+import net.sf.sevenzipjbinding.ISequentialOutStream
+import net.sf.sevenzipjbinding.PropID
+import net.sf.sevenzipjbinding.SevenZip
+import net.sf.sevenzipjbinding.impl.RandomAccessFileInStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.charset.Charset
-import java.util.zip.ZipInputStream
 
 data class VoicebankInfo(
     val name: String,
     val banner: Bitmap?,
-    val folder: File
+    val folder: File,
+    val wavFiles: List<File>
 )
 
 object VoicebankManager {
-    fun importArchive(context: Context, archiveUri: Uri): VoicebankInfo? {
+    fun importArchive(context: Context, archiveUri: Uri): Pair<VoicebankInfo?, String> {
         val targetDir = File(context.filesDir, "active_voicebank")
         if (targetDir.exists()) targetDir.deleteRecursively()
         targetDir.mkdirs()
 
         val tempFile = File(context.cacheDir, "temp_voicebank_import")
-        context.contentResolver.openInputStream(archiveUri)?.use { input ->
-            FileOutputStream(tempFile).use { output -> input.copyTo(output) }
-        } ?: return null
+        try {
+            context.contentResolver.openInputStream(archiveUri)?.use { input ->
+                FileOutputStream(tempFile).use { output -> input.copyTo(output) }
+            } ?: return Pair(null, "No se pudo abrir el archivo")
 
-        val isRar = isRarSignature(tempFile)
-        val extracted = if (isRar) {
-            extractRar(tempFile, targetDir)
-        } else {
-            extractZip(tempFile, targetDir)
-        }
-        tempFile.delete()
+            var extractedCount = 0
+            RandomAccessFile(tempFile, "r").use { raf ->
+                SevenZip.openInArchive(null, RandomAccessFileInStream(raf)).use { inArchive ->
+                    val count = inArchive.numberOfItems
+                    val indices = (0 until count).toList().toIntArray()
 
-        if (!extracted) return null
-        return loadCurrentVoicebank(context)
-    }
+                    inArchive.extract(indices, false, object : IArchiveExtractCallback {
+                        private var currentOutStream: FileOutputStream? = null
 
-    private fun isRarSignature(file: File): Boolean {
-        if (file.length() < 4) return false
-        val header = ByteArray(4)
-        file.inputStream().use { it.read(header) }
-        // Firma mágica "Rar!" (0x52 0x61 0x72 0x21)
-        return header[0] == 0x52.toByte() &&
-               header[1] == 0x61.toByte() &&
-               header[2] == 0x72.toByte() &&
-               header[3] == 0x21.toByte()
-    }
+                        override fun getStream(index: Int, extractAskMode: ExtractAskMode): ISequentialOutStream? {
+                            currentOutStream?.close()
+                            currentOutStream = null
+                            if (extractAskMode != ExtractAskMode.EXTRACT) return null
 
-    private fun extractZip(zipFile: File, targetDir: File): Boolean {
-        return try {
-            var count = 0
-            ZipInputStream(zipFile.inputStream()).use { zis ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    val outFile = File(targetDir, entry.name)
-                    if (outFile.canonicalPath.startsWith(targetDir.canonicalPath)) {
-                        if (entry.isDirectory) {
-                            outFile.mkdirs()
-                        } else {
+                            val isFolder = (inArchive.getProperty(index, PropID.IS_FOLDER) as? Boolean) ?: false
+                            val rawPath = (inArchive.getProperty(index, PropID.PATH) as? String) ?: "item_$index"
+                            val cleanPath = rawPath.replace("\\", "/")
+                            val outFile = File(targetDir, cleanPath)
+
+                            if (!outFile.canonicalPath.startsWith(targetDir.canonicalPath)) return null
+                            if (isFolder) {
+                                outFile.mkdirs()
+                                return null
+                            }
+
                             outFile.parentFile?.mkdirs()
-                            FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
-                            count++
+                            val fos = FileOutputStream(outFile)
+                            currentOutStream = fos
+                            extractedCount++
+
+                            return ISequentialOutStream { data ->
+                                fos.write(data)
+                                data.size
+                            }
                         }
-                    }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
+
+                        override fun prepareOperation(extractAskMode: ExtractAskMode) {}
+                        override fun setOperationResult(extractOperationResult: ExtractOperationResult) {
+                            currentOutStream?.close()
+                            currentOutStream = null
+                        }
+                        override fun setTotal(total: Long) {}
+                        override fun setCompleted(complete: Long) {}
+                    })
                 }
             }
-            count > 0
-        } catch (_: Exception) {
-            false
-        }
-    }
+            tempFile.delete()
 
-    private fun extractRar(rarFile: File, targetDir: File): Boolean {
-        return try {
-            var count = 0
-            Archive(rarFile).use { archive ->
-                var fh = archive.nextFileHeader()
-                while (fh != null) {
-                    val cleanName = (fh.fileNameW.ifBlank { fh.fileNameString }).replace("\\", "/")
-                    val outFile = File(targetDir, cleanName)
-                    if (outFile.canonicalPath.startsWith(targetDir.canonicalPath)) {
-                        if (fh.isDirectory) {
-                            outFile.mkdirs()
-                        } else {
-                            outFile.parentFile?.mkdirs()
-                            FileOutputStream(outFile).use { fos -> archive.extractFile(fh, fos) }
-                            count++
-                        }
-                    }
-                    fh = archive.nextFileHeader()
-                }
+            if (extractedCount == 0) {
+                return Pair(null, "El archivo estaba vacío")
             }
-            count > 0
-        } catch (_: Exception) {
-            false
+
+            val info = loadCurrentVoicebank(context)
+            return if (info != null) {
+                Pair(info, "OK (${info.wavFiles.size} muestras)")
+            } else {
+                Pair(null, "No se encontraron datos válidos")
+            }
+        } catch (e: Exception) {
+            tempFile.delete()
+            return Pair(null, "Error: ${e.message ?: "formato no soportado"}")
         }
     }
 
@@ -111,7 +108,7 @@ object VoicebankManager {
         }
         val rootFolder = charFile?.parentFile ?: targetDir
 
-        var vbName = rootFolder.name.ifBlank { "VOICEBANK" }
+        var vbName = rootFolder.name.takeIf { it != "active_voicebank" && it.isNotBlank() } ?: ""
         var imageRelPath: String? = null
 
         if (charFile != null) {
@@ -133,8 +130,20 @@ object VoicebankManager {
             }
         }
 
+        // Busca todos los archivos .wav del voicebank
+        val wavs = targetDir.walkTopDown()
+            .filter { it.isFile && it.extension.equals("wav", ignoreCase = true) }
+            .toList()
+
+        // Si no había character.txt, deduce el nombre de la carpeta padre de los WAV o del archivo
+        if (vbName.isBlank()) {
+            vbName = wavs.firstOrNull()?.parentFile?.name?.takeIf { it != "active_voicebank" }
+                ?: "VOICEBANK CARGADO"
+        }
+
+        // Busca retrato por character.txt o cualquier imagen dentro del archivo
         val imgFile = (imageRelPath?.let { File(rootFolder, it) }?.takeIf { it.exists() })
-            ?: rootFolder.walkTopDown().firstOrNull {
+            ?: targetDir.walkTopDown().firstOrNull {
                 it.isFile && it.extension.lowercase() in listOf("bmp", "png", "jpg", "jpeg")
             }
 
@@ -142,7 +151,8 @@ object VoicebankManager {
         return VoicebankInfo(
             name = "VOICEBANK // ${vbName.uppercase()}",
             banner = bitmap,
-            folder = rootFolder
+            folder = rootFolder,
+            wavFiles = wavs
         )
     }
 }
