@@ -130,18 +130,15 @@ object VoicebankManager {
             }
         }
 
-        // Busca todos los archivos .wav del voicebank
         val wavs = targetDir.walkTopDown()
             .filter { it.isFile && it.extension.equals("wav", ignoreCase = true) }
             .toList()
 
-        // Si no había character.txt, deduce el nombre de la carpeta padre de los WAV o del archivo
         if (vbName.isBlank()) {
             vbName = wavs.firstOrNull()?.parentFile?.name?.takeIf { it != "active_voicebank" }
                 ?: "VOICEBANK CARGADO"
         }
 
-        // Busca retrato por character.txt o cualquier imagen dentro del archivo
         val imgFile = (imageRelPath?.let { File(rootFolder, it) }?.takeIf { it.exists() })
             ?: targetDir.walkTopDown().firstOrNull {
                 it.isFile && it.extension.lowercase() in listOf("bmp", "png", "jpg", "jpeg")

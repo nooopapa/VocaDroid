@@ -23,7 +23,6 @@ object SynthEngine {
             map[baseName] = file
         }
         voicebankSamples = map
-        // Prioriza una vocal abierta ("a" o "あ") como muestra base si la sílaba exacta no existe
         fallbackSample = map["a"] ?: map["あ"] ?: info.wavFiles.firstOrNull()
     }
 
@@ -49,7 +48,6 @@ object SynthEngine {
                 val baseSampleRate = header.getInt(24).coerceIn(8000, 96000)
                 val bitsPerSample = header.getShort(34).toInt()
 
-                // Localiza el chunk "data" real dentro del WAV
                 var dataOffset = 12
                 var dataSize = 0
                 while (dataOffset + 8 <= bytes.size) {
@@ -68,17 +66,15 @@ object SynthEngine {
                     return@Thread
                 }
 
-                // Convierte a mono PCM 16-bit y aplica envolvente suave para evitar clics
                 val frameCount = dataSize / (2 * channels)
                 val pcmBuffer = ByteBuffer.wrap(bytes, dataOffset, dataSize).order(ByteOrder.LITTLE_ENDIAN)
                 val monoSamples = ShortArray(frameCount)
                 for (i in 0 until frameCount) {
                     val sample = pcmBuffer.short
-                    if (channels > 1) pcmBuffer.short // descarta canal derecho si es estéreo
+                    if (channels > 1) pcmBuffer.short
                     monoSamples[i] = sample
                 }
 
-                // Afinación por semitonos respecto a C4 (MIDI 60)
                 val pitchRatio = 2.0.pow((midiNote - 60) / 12.0)
                 val targetRate = (baseSampleRate * pitchRatio).toInt().coerceIn(8000, 192000)
 
