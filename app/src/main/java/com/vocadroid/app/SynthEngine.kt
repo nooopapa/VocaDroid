@@ -11,36 +11,36 @@ object SynthEngine {
     fun playNoteTone(midiNote: Int, durationSec: Double) {
         Thread {
             val sampleRate = 44100
-            val numSamples = (sampleRate * durationSec).toInt().coerceAtLeast(1500)
+            val numSamples = (sampleRate * durationSec).toInt().coerceAtLeast(1800)
             val buffer = ShortArray(numSamples)
             val freq = 440.0 * 2.0.pow((midiNote - 69) / 12.0)
 
-            val attackSamples = (sampleRate * 0.015).toInt() // Ataque suave de 15ms (sin clics)
-            val releaseSamples = (sampleRate * 0.08).toInt() // Cola suave de 80ms
+            val attackSamples = (sampleRate * 0.012).toInt()
+            val releaseSamples = (sampleRate * 0.07).toInt()
 
             for (i in 0 until numSamples) {
                 val t = i.toDouble() / sampleRate
 
-                // Envolvente ADSR natural tipo piano eléctrico / sinte vocal
                 val attackEnv = if (i < attackSamples) i.toDouble() / attackSamples else 1.0
-                val decayEnv = exp(-1.8 * t)
+                val decayEnv = exp(-1.3 * t)
                 val releaseEnv = if (i > numSamples - releaseSamples) {
                     (numSamples - i).toDouble() / releaseSamples
                 } else {
                     1.0
                 }
-                val env = attackEnv * (0.35 + 0.65 * decayEnv) * releaseEnv
+                val env = attackEnv * (0.48 + 0.52 * decayEnv) * releaseEnv
 
-                // Suma de armónicos para timbre cálido (fundamental + octava + quinta + brillo suave)
                 val w = 2.0 * Math.PI * freq * t
                 val sample = (
                     1.00 * sin(w) +
-                    0.45 * sin(2.0 * w) +
-                    0.22 * sin(3.0 * w) +
-                    0.10 * sin(4.0 * w)
-                ) / 1.77
+                    0.55 * sin(2.0 * w) +
+                    0.30 * sin(3.0 * w) +
+                    0.14 * sin(4.0 * w)
+                ) / 1.99
 
-                buffer[i] = (sample * env * Short.MAX_VALUE * 0.42).toInt().toShort()
+                // Ganancia aumentada al 82% con límite seguro para evitar saturación
+                val scaled = (sample * env * Short.MAX_VALUE * 0.82).toInt()
+                buffer[i] = scaled.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             }
 
             val track = AudioTrack.Builder()

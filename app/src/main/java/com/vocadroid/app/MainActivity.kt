@@ -28,7 +28,7 @@ class MainActivity : AppCompatActivity() {
                         pianoRollView.setVoicebank(info)
                         Toast.makeText(this, "Cargado: ${info.name}", Toast.LENGTH_SHORT).show()
                     } else {
-                        Toast.makeText(this, "No se pudo leer el ZIP", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "No se pudo leer el archivo", Toast.LENGTH_SHORT).show()
                     }
                 }
             }.start()
@@ -38,11 +38,10 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pianoRollView = PianoRollView(this) {
-            pickZipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
+            pickZipLauncher.launch(arrayOf("*/*"))
         }
         setContentView(pianoRollView)
 
-        // Si ya habías importado un voicebank antes, lo recarga automáticamente al abrir la app
         VoicebankManager.loadCurrentVoicebank(this)?.let {
             pianoRollView.setVoicebank(it)
         }
@@ -66,7 +65,6 @@ class PianoRollView(
     private val retroConsole = RetroConsole(resources)
     private val pianoAreaHeight get() = max(200f, height - retroConsole.heightPx)
 
-    // Estado del menú plegable de "tres rayitas" arriba a la derecha
     private var isMenuExpanded = false
     private val menuButtonRect = RectF()
     private val menuPanelRect = RectF()
@@ -78,6 +76,10 @@ class PianoRollView(
     private var lastTouchY = 0f
     private var isDragging = false
     private var gestureLocked = false
+
+    // Control táctil del teclado vertical izquierdo
+    private var isTouchingPianoKeys = false
+    private var activeKeyRow = -1
 
     private var isPlaying = false
     private var playheadStep = 0f
@@ -91,6 +93,7 @@ class PianoRollView(
     private val gridPaint = Paint().apply { color = Color.parseColor("#2A2A35"); strokeWidth = 2f }
     private val whiteKeyPaint = Paint().apply { color = Color.parseColor("#E8E8F0") }
     private val blackKeyPaint = Paint().apply { color = Color.parseColor("#22222A") }
+    private val activeKeyPaint = Paint().apply { color = Color.parseColor("#39C5BB") }
     private val notePaint = Paint().apply { color = Color.parseColor("#39C5BB"); isAntiAlias = true }
     private val playheadPaint = Paint().apply { color = Color.parseColor("#FF4B5C"); strokeWidth = 4f }
     private val textPaint = Paint().apply { color = Color.WHITE; textSize = 30f; isAntiAlias = true }
@@ -98,7 +101,6 @@ class PianoRollView(
     private val lockBadgePaint = Paint().apply { color = Color.parseColor("#CC39C5BB"); isAntiAlias = true }
     private val lockTextPaint = Paint().apply { color = Color.BLACK; textSize = 28f; isFakeBoldText = true; isAntiAlias = true }
 
-    // Pinceles menú hamburguesa plegable
     private val menuBgPaint = Paint().apply { color = Color.parseColor("#E616161F"); isAntiAlias = true }
     private val menuStrokePaint = Paint().apply { color = Color.parseColor("#39C5BB"); style = Paint.Style.STROKE; strokeWidth = 3f; isAntiAlias = true }
     private val menuLinePaint = Paint().apply { color = Color.WHITE; strokeWidth = 5f; strokeCap = Paint.Cap.ROUND; isAntiAlias = true }
@@ -159,6 +161,8 @@ class PianoRollView(
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
             gestureLocked = true
             isDragging = true
+            isTouchingPianoKeys = false
+            activeKeyRow = -1
             return true
         }
 
@@ -216,6 +220,7 @@ class PianoRollView(
         }
         canvas.restore()
 
+        // Teclado vertical izquierdo interactivo
         canvas.save()
         canvas.translate(0f, -scrollY)
         keyTextPaint.textSize = (24f * scaleFactor).coerceIn(16f, 34f)
@@ -224,8 +229,14 @@ class PianoRollView(
             val midiNote = 72 - row
             val name = noteNames[midiNote % 12]
             val isBlack = name.contains("#")
-            canvas.drawRect(0f, y, baseKeyWidth, y + cellHeight - 2f, if (isBlack) blackKeyPaint else whiteKeyPaint)
-            keyTextPaint.color = if (isBlack) Color.WHITE else Color.BLACK
+            val isPressed = (row == activeKeyRow)
+            val paintToUse = when {
+                isPressed -> activeKeyPaint
+                isBlack -> blackKeyPaint
+                else -> whiteKeyPaint
+            }
+            canvas.drawRect(0f, y, baseKeyWidth, y + cellHeight - 2f, paintToUse)
+            keyTextPaint.color = if (isBlack && !isPressed) Color.WHITE else Color.BLACK
             canvas.drawText("$name${midiNote / 12 - 1}", 16f, y + cellHeight * 0.65f, keyTextPaint)
         }
         canvas.restore()
@@ -249,7 +260,6 @@ class PianoRollView(
         val btnSize = dpToPx(42f)
         menuButtonRect.set(width - margin - btnSize, margin, width - margin, margin + btnSize)
 
-        // Botón compacto de "tres rayitas"
         canvas.drawRoundRect(menuButtonRect, dpToPx(10f), dpToPx(10f), menuBgPaint)
         canvas.drawRoundRect(menuButtonRect, dpToPx(10f), dpToPx(10f), menuStrokePaint)
 
@@ -261,7 +271,6 @@ class PianoRollView(
         canvas.drawLine(cx - halfW, cy, cx + halfW, cy, menuLinePaint)
         canvas.drawLine(cx - halfW, cy + offsetY, cx + halfW, cy + offsetY, menuLinePaint)
 
-        // Panel desplegable de parámetros cuando está abierto
         if (isMenuExpanded) {
             val panelW = dpToPx(240f)
             val panelH = dpToPx(125f)
@@ -283,20 +292,27 @@ class PianoRollView(
             canvas.drawRoundRect(importBtnRect, dpToPx(8f), dpToPx(8f), menuItemBgPaint)
             canvas.drawRoundRect(importBtnRect, dpToPx(8f), dpToPx(8f), menuStrokePaint)
 
-            canvas.drawText("+ Importar Voicebank (.zip)", importBtnRect.left + dpToPx(10f), importBtnRect.top + dpToPx(28f), menuTitlePaint)
+            canvas.drawText("+ Importar Voicebank (.zip/.rar)", importBtnRect.left + dpToPx(10f), importBtnRect.top + dpToPx(28f), menuTitlePaint)
             canvas.drawText("Extrae imagen y nombre al deck", importBtnRect.left + dpToPx(10f), importBtnRect.top + dpToPx(50f), menuSubPaint)
+        }
+    }
+
+    private fun triggerPianoKeyAt(y: Float) {
+        val row = ((y + scrollY) / cellHeight).toInt()
+        if (row in 0 until notesCount && row != activeKeyRow) {
+            activeKeyRow = row
+            SynthEngine.playNoteTone(72 - row, 0.30)
+            invalidate()
         }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            // 1. Toque en el botón de "tres rayitas"
             if (menuButtonRect.contains(event.x, event.y)) {
                 isMenuExpanded = !isMenuExpanded
                 invalidate()
                 return true
             }
-            // 2. Toque dentro del menú desplegado
             if (isMenuExpanded) {
                 if (importBtnRect.contains(event.x, event.y)) {
                     isMenuExpanded = false
@@ -304,14 +320,12 @@ class PianoRollView(
                     onImportVoicebankClick()
                     return true
                 } else if (!menuPanelRect.contains(event.x, event.y)) {
-                    // Tocar fuera del menú lo encoge automáticamente
                     isMenuExpanded = false
                     invalidate()
                     return true
                 }
                 return true
             }
-            // 3. Toque en la consola inferior
             if (event.y >= pianoAreaHeight) {
                 if (retroConsole.redWheelBounds.contains(event.x, event.y)) {
                     isPlaying = !isPlaying
@@ -320,6 +334,28 @@ class PianoRollView(
                 }
                 return true
             }
+            // Si toca el teclado vertical izquierdo (x <= baseKeyWidth)
+            if (event.x <= baseKeyWidth && event.y < pianoAreaHeight) {
+                isTouchingPianoKeys = true
+                triggerPianoKeyAt(event.y)
+                return true
+            }
+        }
+
+        if (isTouchingPianoKeys) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    if (event.y < pianoAreaHeight) {
+                        triggerPianoKeyAt(event.y)
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    isTouchingPianoKeys = false
+                    activeKeyRow = -1
+                    invalidate()
+                }
+            }
+            return true
         }
 
         if (isMenuExpanded || (event.y >= pianoAreaHeight && !isDragging && !gestureLocked)) {
