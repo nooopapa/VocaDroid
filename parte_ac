@@ -1,0 +1,300 @@
+            val y = row * cellHeight
+            canvas.drawLine(0f, y, STEPS_COUNT * cellWidth, y, gridPaint)
+        }
+        for (col in 0 until STEPS_COUNT) {
+            val x = col * cellWidth
+            canvas.drawLine(x, 0f, x, NOTES_COUNT * cellHeight, gridPaint)
+        }
+
+        val currentTextSize = (spToPx(11.5f) * scaleFactor).coerceIn(spToPx(8f), spToPx(18f))
+        textPaint.textSize = currentTextSize
+        textDarkPaint.textSize = currentTextSize
+
+        val noteInset = dpToPx(1.5f)
+        val cornerR = dpToPx(4f)
+
+        for (note in editor.placedNotes) {
+            val left = note.step * cellWidth + noteInset
+            val top = note.pitchIndex * cellHeight + noteInset
+            val right = (note.step + note.length) * cellWidth - noteInset
+            val bottom = (note.pitchIndex + 1) * cellHeight - noteInset
+
+            val isWarning = editor.isNoteInWarningState(note)
+            val paint = when {
+                isWarning -> noteWarningPaint
+                (note === editor.resizingNote || note === editor.movingNote) -> noteResizingPaint
+                else -> notePaint
+            }
+            canvas.drawRoundRect(left, top, right, bottom, cornerR, cornerR, paint)
+            if (isWarning) {
+                canvas.drawRoundRect(left, top, right, bottom, cornerR, cornerR, noteWarningBorderPaint)
+            }
+
+            val handleWidth = (dpToPx(5f) * scaleFactor).coerceIn(dpToPx(3.5f), dpToPx(8f))
+            val handleMargin = dpToPx(2f)
+            canvas.drawRoundRect(
+                right - handleWidth - handleMargin,
+                top + dpToPx(3f),
+                right - handleMargin,
+                bottom - dpToPx(3f),
+                dpToPx(2f),
+                dpToPx(2f),
+                resizeHandlePaint
+            )
+
+            val labelPaint = if (isWarning) textDarkPaint else textPaint
+            canvas.drawText(note.lyric, left + dpToPx(5f), bottom - cellHeight * 0.28f, labelPaint)
+
+            val laneTop = bottom + dpToPx(1f)
+            val laneHeight = (cellHeight * 0.36f).coerceIn(dpToPx(7f), dpToPx(14f))
+            val laneMidY = laneTop + laneHeight * 0.5f
+            val waveLeft = left + dpToPx(2f)
+            val waveRight = right - dpToPx(2f)
+            val waveWidth = (waveRight - waveLeft).coerceAtLeast(dpToPx(3f))
+
+            reusableWavePath.reset()
+            if (note.vibratoEnabled) {
+                canvas.drawRoundRect(waveLeft, laneTop, waveRight, laneTop + laneHeight, dpToPx(2.5f), dpToPx(2.5f), vibratoLaneBgPaint)
+                val startX = waveLeft + waveWidth * note.vibratoStartRatio.coerceIn(0f, 0.85f)
+                reusableWavePath.moveTo(waveLeft, laneMidY)
+                reusableWavePath.lineTo(startX, laneMidY)
+
+                val activeW = (waveRight - startX).coerceAtLeast(1f)
+                val noteSec = ((60f / bpm) / 4f) * note.length
+                val totalCycles = (note.vibratoRateHz * noteSec).coerceIn(1.5f, 18f)
+                val ampPx = ((note.vibratoDepthCents / 100f) * (laneHeight * 0.44f)).coerceIn(dpToPx(1f), laneHeight * 0.46f)
+                val samples = (activeW / dpToPx(1.5f)).toInt().coerceIn(12, 160)
+
+                for (s in 0..samples) {
+                    val t = s.toFloat() / samples
+                    val env = (t * 4f).coerceIn(0f, 1f)
+                    val x = startX + t * activeW
+                    val y = laneMidY - kotlin.math.sin(t * totalCycles * 2.0 * Math.PI).toFloat() * ampPx * env
+                    reusableWavePath.lineTo(x, y)
+                }
+                canvas.drawPath(reusableWavePath, vibratoActivePaint)
+            } else {
+                val cycles = (note.length * 1.5f).coerceAtLeast(2f)
+                val samples = (waveWidth / dpToPx(2f)).toInt().coerceIn(8, 80)
+                for (s in 0..samples) {
+                    val t = s.toFloat() / samples
+                    val x = waveLeft + t * waveWidth
+                    val y = laneMidY - kotlin.math.sin(t * cycles * 2.0 * Math.PI).toFloat() * dpToPx(1.2f)
+                    if (s == 0) reusableWavePath.moveTo(x, y) else reusableWavePath.lineTo(x, y)
+                }
+                canvas.drawPath(reusableWavePath, vibratoInactivePaint)
+            }
+        }
+
+        val px = playheadStep * cellWidth
+        canvas.drawLine(px, 0f, px, NOTES_COUNT * cellHeight, playheadPaint)
+        val headR = dpToPx(9f)
+        reusableHeadPath.reset()
+        reusableHeadPath.moveTo(px - headR, scrollY)
+        reusableHeadPath.lineTo(px + headR, scrollY)
+        reusableHeadPath.lineTo(px, scrollY + headR * 1.4f)
+        reusableHeadPath.close()
+        canvas.drawPath(reusableHeadPath, playheadPaint)
+        canvas.restore()
+
+        canvas.save()
+        canvas.translate(0f, -scrollY)
+        keyTextPaint.textSize = (spToPx(10f) * scaleFactor).coerceIn(spToPx(7f), spToPx(15f))
+        val keyDivider = dpToPx(1f)
+        for (row in 0 until NOTES_COUNT) {
+            val y = row * cellHeight
+            val midiNote = TOP_MIDI_NOTE - row
+            val name = noteNames[midiNote % 12]
+            val isBlack = name.contains("#")
+            val isPressed = (row == activeKeyRow)
+            val paintToUse = when {
+                isPressed -> activeKeyPaint
+                isBlack -> blackKeyPaint
+                else -> whiteKeyPaint
+            }
+            canvas.drawRect(0f, y, baseKeyWidth, y + cellHeight - keyDivider, paintToUse)
+            keyTextPaint.color = if (isBlack && !isPressed) Color.WHITE else Color.BLACK
+            canvas.drawText("$name${midiNote / 12 - 1}", dpToPx(6f), y + cellHeight * 0.65f, keyTextPaint)
+        }
+        canvas.restore()
+
+        drawTopMenu(canvas)
+
+        if (touchMode == TouchMode.ZOOM_LOCKED) {
+            val badgeW = dpToPx(102f)
+            val badgeH = dpToPx(24f)
+            val gap = dpToPx(8f)
+            val topBadge = dpToPx(12f)
+            val left = menuButtonRect.left - badgeW - gap
+            canvas.drawRoundRect(left, topBadge, menuButtonRect.left - gap, topBadge + badgeH, dpToPx(8f), dpToPx(8f), lockBadgePaint)
+            canvas.drawText("ZOOM (${String.format("%.1f", scaleFactor)}x)", left + dpToPx(10f), topBadge + dpToPx(16f), lockTextPaint)
+        }
+        canvas.restore()
+
+        retroConsole.draw(canvas, pianoAreaHeight, width.toFloat(), height.toFloat(), isPlaying)
+        if (isVbBlocksOpen) drawVoicebankBlocksCanvas(canvas)
+    }
+
+    private fun drawTopMenu(canvas: Canvas) {
+        val margin = dpToPx(12f)
+        val btnSize = dpToPx(42f)
+        menuButtonRect.set(width - margin - btnSize, margin, width - margin, margin + btnSize)
+
+        canvas.drawRoundRect(menuButtonRect, dpToPx(10f), dpToPx(10f), menuBgPaint)
+        canvas.drawRoundRect(menuButtonRect, dpToPx(10f), dpToPx(10f), menuStrokePaint)
+
+        val cx = menuButtonRect.centerX()
+        val cy = menuButtonRect.centerY()
+        val halfW = dpToPx(10f)
+        val offsetY = dpToPx(6f)
+        canvas.drawLine(cx - halfW, cy - offsetY, cx + halfW, cy - offsetY, menuLinePaint)
+        canvas.drawLine(cx - halfW, cy, cx + halfW, cy, menuLinePaint)
+        canvas.drawLine(cx - halfW, cy + offsetY, cx + halfW, cy + offsetY, menuLinePaint)
+
+        if (isMenuExpanded) {
+            val panelW = dpToPx(240f)
+            val panelH = dpToPx(125f)
+            val panelTop = menuButtonRect.bottom + dpToPx(8f)
+            menuPanelRect.set(width - margin - panelW, panelTop, width - margin, panelTop + panelH)
+
+            canvas.drawRoundRect(menuPanelRect, dpToPx(12f), dpToPx(12f), menuBgPaint)
+            canvas.drawRoundRect(menuPanelRect, dpToPx(12f), dpToPx(12f), menuStrokePaint)
+
+            val pad = dpToPx(12f)
+            canvas.drawText("PARÁMETROS", menuPanelRect.left + pad, menuPanelRect.top + dpToPx(24f), menuTitlePaint)
+
+            importBtnRect.set(
+                menuPanelRect.left + pad,
+                menuPanelRect.top + dpToPx(36f),
+                menuPanelRect.right - pad,
+                menuPanelRect.bottom - pad
+            )
+            canvas.drawRoundRect(importBtnRect, dpToPx(8f), dpToPx(8f), menuItemBgPaint)
+            canvas.drawRoundRect(importBtnRect, dpToPx(8f), dpToPx(8f), menuStrokePaint)
+
+            canvas.drawText("+ Importar Voicebank (.zip/.rar)", importBtnRect.left + dpToPx(10f), importBtnRect.top + dpToPx(28f), menuTitlePaint)
+            canvas.drawText("Extrae imagen y nombre al deck", importBtnRect.left + dpToPx(10f), importBtnRect.top + dpToPx(50f), menuSubPaint)
+        }
+    }
+
+    private fun triggerPianoKeyAt(y: Float) {
+        val row = ((y + scrollY) / cellHeight).toInt()
+        if (row in 0 until NOTES_COUNT && row != activeKeyRow) {
+            activeKeyRow = row
+            SynthEngine.playReferenceTone(TOP_MIDI_NOTE - row, 0.30)
+            invalidate()
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (menuButtonRect.contains(event.x, event.y)) {
+                isMenuExpanded = !isMenuExpanded
+                invalidate()
+                return true
+            }
+            if (isMenuExpanded) {
+                if (importBtnRect.contains(event.x, event.y)) {
+                    isMenuExpanded = false
+                    invalidate()
+                    onImportVoicebankClick()
+                } else if (!menuPanelRect.contains(event.x, event.y)) {
+                    isMenuExpanded = false
+                    invalidate()
+                }
+                return true
+            }
+            if (event.y >= pianoAreaHeight) {
+                if (retroConsole.redWheelBounds.contains(event.x, event.y)) {
+                    isPlaying = !isPlaying
+                    if (isPlaying) {
+                        lastPlayedStepInt = -1
+                        wakeAnimationLoop()
+                    }
+                    invalidate()
+                } else if (retroConsole.rewindButtonBounds.contains(event.x, event.y)) {
+                    playheadStep = 0f
+                    lastPlayedStepInt = -1
+                    invalidate()
+                } else if (event.x > retroConsole.rewindButtonBounds.right) {
+                    isVbBlocksOpen = !isVbBlocksOpen
+                    invalidate()
+                }
+                return true
+            }
+            if (event.x <= baseKeyWidth) {
+                touchMode = TouchMode.PLAYING_PIANO
+                triggerPianoKeyAt(event.y)
+                return true
+            }
+
+            val worldX = event.x - baseKeyWidth + scrollX
+            val playheadWorldX = playheadStep * cellWidth
+            if (abs(worldX - playheadWorldX) <= dpToPx(24f)) {
+                touchMode = TouchMode.DRAGGING_PLAYHEAD
+                invalidate()
+                return true
+            }
+
+            val row = ((event.y + scrollY) / cellHeight).toInt()
+            if (editor.tryStartResize(row, worldX, cellWidth, dpToPx(22f))) {
+                touchMode = TouchMode.RESIZING_NOTE
+                invalidate()
+                return true
+            }
+
+            val hitNote = editor.findNoteAt(row, worldX, cellWidth)
+            if (hitNote != null) {
+                touchMode = TouchMode.MOVING_NOTE
+                pendingMoveNote = hitNote
+                pendingMoveDownX = event.x
+                pendingMoveDownY = event.y
+                return true
+            }
+
+            touchMode = TouchMode.PANNING
+            lastTouchX = event.x
+            lastTouchY = event.y
+            hasPannedBeyondSlop = false
+        }
+
+        when (touchMode) {
+            TouchMode.DRAGGING_PLAYHEAD -> {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_MOVE -> {
+                        val worldX = event.x - baseKeyWidth + scrollX
+                        playheadStep = (worldX / cellWidth).coerceIn(0f, (STEPS_COUNT - 1).toFloat())
+                        lastPlayedStepInt = playheadStep.toInt() - 1
+                        invalidate()
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        touchMode = TouchMode.IDLE
+                        invalidate()
+                    }
+                }
+                return true
+            }
+
+            TouchMode.RESIZING_NOTE -> {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_MOVE -> {
+                        val worldX = event.x - baseKeyWidth + scrollX
+                        editor.updateResize(worldX, cellWidth)
+                        invalidate()
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        editor.endResize()
+                        touchMode = TouchMode.IDLE
+                        wakeAnimationLoop(45)
+                        invalidate()
+                    }
+                }
+                return true
+            }
+
+            TouchMode.MOVING_NOTE -> {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_MOVE -> {
+                        val worldX = event.x - baseKeyWidth + scrollX
+                        val worldY = event.y + scrollY
+                        if (editor.movingNote == null && pendingMoveNote != null) {

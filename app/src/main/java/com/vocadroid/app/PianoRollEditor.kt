@@ -3,6 +3,12 @@ package com.vocadroid.app
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+sealed class TapAction {
+    data class Created(val midiNote: Int, val lyric: String) : TapAction()
+    data class EditNote(val note: NoteBlock) : TapAction()
+    object None : TapAction()
+}
+
 class PianoRollEditor(
     private val notesCount: Int = 24,
     private val stepsCount: Int = 64
@@ -11,6 +17,11 @@ class PianoRollEditor(
 
     var resizingNote: NoteBlock? = null
         private set
+    var movingNote: NoteBlock? = null
+        private set
+    private var moveGrabStepOffset: Float = 0f
+    private var moveOrigPitch: Int = 0
+    private var moveOrigStep: Int = 0
     var isOverlapWarning: Boolean = false
         private set
     var blockingNote: NoteBlock? = null
@@ -26,7 +37,7 @@ class PianoRollEditor(
     }
 
     fun isNoteInWarningState(note: NoteBlock): Boolean {
-        val activeDragWarning = isOverlapWarning && (note === resizingNote || note === blockingNote)
+        val activeDragWarning = isOverlapWarning && (note === resizingNote || note === movingNote || note === blockingNote)
         val flashWarning = (note === flashWarningNote) && System.currentTimeMillis() <= flashEndTime
         return activeDragWarning || flashWarning
     }
@@ -76,21 +87,72 @@ class PianoRollEditor(
         blockingNote = null
     }
 
-    /**
-     * Toca una celda:
-     * - Si toca una nota existente en esa fila/paso, la elimina.
-     * - Si el tiempo ya está ocupado en otra fila, activa destello claro de advertencia.
-     * - Si está libre, crea la nota y devuelve su nota MIDI para sonarla.
-     */
-    fun handleCellTap(row: Int, col: Int, defaultLen: Int = 2): Int? {
-        if (row !in 0 until notesCount || col !in 0 until stepsCount) return null
+    fun findNoteAt(row: Int, worldX: Float, cellWidth: Float): NoteBlock? {
+        return placedNotes.findLast { note ->
+            val leftX = note.step * cellWidth
+            val rightX = (note.step + note.length) * cellWidth
+            note.pitchIndex == row && worldX in leftX..rightX
+        }
+    }
+
+    fun findVibratoLaneNoteAt(worldX: Float, worldY: Float, cellWidth: Float, cellHeight: Float): NoteBlock? {
+        return placedNotes.findLast { note ->
+            val leftX = note.step * cellWidth
+            val rightX = (note.step + note.length) * cellWidth
+            val laneTop = (note.pitchIndex + 1) * cellHeight - 4f
+            val laneBottom = laneTop + (cellHeight * 0.44f).coerceIn(22f, 40f)
+            worldX in leftX..rightX && worldY in laneTop..laneBottom
+        }
+    }
+
+    fun startMove(note: NoteBlock, worldX: Float, cellWidth: Float) {
+        movingNote = note
+        moveGrabStepOffset = ((worldX / cellWidth) - note.step).coerceIn(0f, (note.length - 0.1f).coerceAtLeast(0f))
+        moveOrigPitch = note.pitchIndex
+        moveOrigStep = note.step
+        isOverlapWarning = false
+        blockingNote = null
+    }
+
+    fun updateMove(worldX: Float, worldY: Float, cellWidth: Float, cellHeight: Float): Boolean {
+        val current = movingNote ?: return false
+        val targetRow = (worldY / cellHeight).toInt().coerceIn(0, notesCount - 1)
+        val targetStep = ((worldX / cellWidth) - moveGrabStepOffset).roundToInt()
+            .coerceIn(0, (stepsCount - current.length).coerceAtLeast(0))
+
+        val targetEnd = targetStep + current.length
+        val colliding = placedNotes.find { other ->
+            other !== current && targetStep < (other.step + other.length) && targetEnd > other.step
+        }
+
+        val pitchChanged = current.pitchIndex != targetRow
+        current.pitchIndex = targetRow
+
+        if (colliding != null) {
+            isOverlapWarning = true
+            blockingNote = colliding
+        } else {
+            current.step = targetStep
+            isOverlapWarning = false
+            blockingNote = null
+        }
+        return pitchChanged
+    }
+
+    fun endMove() {
+        movingNote = null
+        isOverlapWarning = false
+        blockingNote = null
+    }
+
+    fun handleCellTap(row: Int, col: Int, defaultLen: Int = 2): TapAction {
+        if (row !in 0 until notesCount || col !in 0 until stepsCount) return TapAction.None
 
         val exactNote = placedNotes.find {
             it.pitchIndex == row && col in it.step until (it.step + it.length)
         }
         if (exactNote != null) {
-            placedNotes.remove(exactNote)
-            return null
+            return TapAction.EditNote(exactNote)
         }
 
         val newEnd = (col + defaultLen).coerceAtMost(stepsCount)
@@ -102,10 +164,15 @@ class PianoRollEditor(
         if (colliding != null) {
             flashWarningNote = colliding
             flashEndTime = System.currentTimeMillis() + 380L
-            return null
+            return TapAction.None
         }
 
-        placedNotes.add(NoteBlock(row, col, defaultLen))
-        return 72 - row
+        val note = NoteBlock(row, col, defaultLen, "ra")
+        placedNotes.add(note)
+        return TapAction.Created(72 - row, note.lyric)
+    }
+
+    fun removeNote(note: NoteBlock) {
+        placedNotes.remove(note)
     }
 }

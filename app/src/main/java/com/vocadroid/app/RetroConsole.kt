@@ -7,6 +7,8 @@ import android.util.TypedValue
 class RetroConsole(private val resources: Resources) {
     val heightPx = dpToPx(135f)
     val redWheelBounds = RectF()
+    val rewindButtonBounds = RectF()
+    val voicebankSlotBounds = RectF()
 
     var marqueeOffset = 0f
     var voicebankName = "VOCADROID // SIN VOICEBANK [TOCA ≡]"
@@ -28,9 +30,7 @@ class RetroConsole(private val resources: Resources) {
     fun applyVoicebank(info: VoicebankInfo) {
         voicebankName = info.name
         marqueeOffset = 0f
-        if (info.banner != null) {
-            voicebankBanner = info.banner
-        }
+        voicebankBanner = info.banner ?: createDefaultVoicebankArt()
     }
 
     fun updateAnimation(dt: Float) {
@@ -129,7 +129,54 @@ class RetroConsole(private val resources: Resources) {
         }
 
         // 2. Ranura horizontal (~3cm x 1cm) para imagen del Voicebank
-        val slotLeft = wheelCx + outerBezelRadius + dpToPx(22f)
+        // 1.5 Botón circular de volver al inicio (|<)
+        val rewRadius = dpToPx(19f)
+        val rewOuter = rewRadius + dpToPx(4f)
+        val rewCx = wheelCx + outerBezelRadius + dpToPx(14f) + rewOuter
+        val rewCy = centerY + dpToPx(12f)
+
+        rewindButtonBounds.set(
+            rewCx - rewOuter - dpToPx(6f),
+            rewCy - rewOuter - dpToPx(6f),
+            rewCx + rewOuter + dpToPx(6f),
+            rewCy + rewOuter + dpToPx(6f)
+        )
+
+        val rewBezelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                rewCx, rewCy - rewOuter,
+                rewCx, rewCy + rewOuter,
+                intArrayOf(Color.parseColor("#C2C6D0"), Color.parseColor("#6E7380"), Color.parseColor("#2E3138")),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawCircle(rewCx, rewCy, rewOuter, rewBezelPaint)
+        canvas.drawCircle(rewCx, rewCy, rewRadius + dpToPx(1.5f), innerWellPaint)
+
+        val rewBodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                rewCx, rewCy - rewRadius * 0.25f,
+                rewRadius * 1.15f,
+                intArrayOf(Color.parseColor("#545B6B"), Color.parseColor("#2B2F38"), Color.parseColor("#181A20")),
+                floatArrayOf(0f, 0.65f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawCircle(rewCx, rewCy, rewRadius, rewBodyPaint)
+
+        // Icono |<
+        val rIcon = dpToPx(6.5f)
+        canvas.drawRect(rewCx - rIcon * 0.85f, rewCy - rIcon, rewCx - rIcon * 0.45f, rewCy + rIcon, wheelIconPaint)
+        val rewTri = Path().apply {
+            moveTo(rewCx + rIcon * 0.85f, rewCy - rIcon)
+            lineTo(rewCx - rIcon * 0.35f, rewCy)
+            lineTo(rewCx + rIcon * 0.85f, rewCy + rIcon)
+            close()
+        }
+        canvas.drawPath(rewTri, wheelIconPaint)
+
+        val slotLeft = rewCx + rewOuter + dpToPx(14f)
         val slotW = (viewWidth - slotLeft - dpToPx(18f)).coerceAtMost(dpToPx(210f))
         val slotH = dpToPx(58f)
         val lcdH = dpToPx(26f)
@@ -149,6 +196,12 @@ class RetroConsole(private val resources: Resources) {
         // 3. Marquesina delimitada debajo de la ranura
         val lcdTop = slotRect.bottom + gapBetween
         val lcdRect = RectF(slotLeft, lcdTop, slotLeft + slotW, lcdTop + lcdH)
+        voicebankSlotBounds.set(
+            slotLeft - dpToPx(4f),
+            slotTop - dpToPx(4f),
+            slotLeft + slotW + dpToPx(4f),
+            lcdRect.bottom + dpToPx(4f)
+        )
         canvas.drawRoundRect(lcdRect, dpToPx(5f), dpToPx(5f), lcdBgPaint)
         canvas.drawRoundRect(lcdRect, dpToPx(5f), dpToPx(5f), slotFramePaint)
 

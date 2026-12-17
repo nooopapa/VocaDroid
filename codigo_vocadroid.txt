@@ -1,0 +1,2709 @@
+=== BUILD.GRADLE ===
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.vocadroid.app"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.vocadroid.app"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = "0.1"
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation("com.github.omicronapps:7-Zip-JBinding-4Android:Release-16.02-2.02")
+    implementation("androidx.core:core-ktx:1.12.0")
+    implementation("androidx.appcompat:appcompat:1.6.1")
+}
+
+=== CODIGO FUENTE ===
+----- FILE: app/src/main/AndroidManifest.xml -----
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application
+        android:label="VocaDroid"
+        android:theme="@style/Theme.AppCompat.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:screenOrientation="portrait"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+
+----- FILE: app/src/main/java/com/vocadroid/app/MainActivity.kt -----
+package com.vocadroid.app
+
+import android.app.AlertDialog
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import java.util.concurrent.Executors
+
+class MainActivity : AppCompatActivity() {
+    private lateinit var pianoRollView: PianoRollView
+    private val importExecutor = Executors.newSingleThreadExecutor()
+
+    private val pickZipLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            Toast.makeText(this, "Extrayendo voicebank...", Toast.LENGTH_SHORT).show()
+            importExecutor.execute {
+                val (info, statusMsg) = VoicebankManager.importArchive(applicationContext, uri)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (info != null) {
+                        pianoRollView.setVoicebank(info)
+                        Toast.makeText(this, "${info.name} ($statusMsg)", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this, statusMsg, Toast.LENGTH_LONG).show()
+                        pianoRollView.showDebugStatus(statusMsg)
+                    }
+                }
+            }
+        }
+    }
+
+    private val pickFolderLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            Toast.makeText(this, "Escaneando carpetas de WAVs...", Toast.LENGTH_SHORT).show()
+            importExecutor.execute {
+                val (info, statusMsg) = VoicebankManager.importFolderTree(applicationContext, uri)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (info != null) {
+                        pianoRollView.setVoicebank(info)
+                        Toast.makeText(this, "${info.name} ($statusMsg)", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this, statusMsg, Toast.LENGTH_LONG).show()
+                        pianoRollView.showDebugStatus(statusMsg)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showImportMethodDialog() {
+        val options = arrayOf("Carpeta de WAVs ya extraída", "Archivo comprimido (.zip / .7z / .rar)")
+        AlertDialog.Builder(this)
+            .setTitle("Importar Voicebank")
+            .setItems(options) { _, which ->
+                if (which == 0) pickFolderLauncher.launch(null)
+                else pickZipLauncher.launch(arrayOf("*/*"))
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        pianoRollView = PianoRollView(this) { showImportMethodDialog() }
+        setContentView(pianoRollView)
+        VoicebankManager.loadCurrentVoicebank(this)?.let { pianoRollView.setVoicebank(it) }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        importExecutor.shutdownNow()
+    }
+}
+
+----- FILE: app/src/main/java/com/vocadroid/app/Models.kt -----
+package com.vocadroid.app
+
+data class NoteBlock(
+    var pitchIndex: Int,
+    var step: Int,
+    var length: Int = 2,
+    var lyric: String = "ra",
+    var vibratoEnabled: Boolean = false,
+    var vibratoDepthCents: Float = 45f,
+    var vibratoRateHz: Float = 5.5f,
+    var vibratoStartRatio: Float = 0.25f,
+    var legatoEnabled: Boolean = true,
+    var portamentoMs: Float = 45f,
+    var legatoOverlapMs: Float = 35f
+)
+
+----- FILE: app/src/main/java/com/vocadroid/app/PianoRollEditor.kt -----
+package com.vocadroid.app
+
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+sealed class TapAction {
+    data class Created(val midiNote: Int, val lyric: String) : TapAction()
+    data class EditNote(val note: NoteBlock) : TapAction()
+    object None : TapAction()
+}
+
+class PianoRollEditor(
+    private val notesCount: Int = 24,
+    private val stepsCount: Int = 64
+) {
+    val placedNotes = mutableListOf<NoteBlock>()
+
+    var resizingNote: NoteBlock? = null
+        private set
+    var movingNote: NoteBlock? = null
+        private set
+    private var moveGrabStepOffset: Float = 0f
+    private var moveOrigPitch: Int = 0
+    private var moveOrigStep: Int = 0
+    var isOverlapWarning: Boolean = false
+        private set
+    var blockingNote: NoteBlock? = null
+        private set
+
+    private var flashWarningNote: NoteBlock? = null
+    private var flashEndTime: Long = 0L
+
+    fun updateTimers() {
+        if (flashWarningNote != null && System.currentTimeMillis() > flashEndTime) {
+            flashWarningNote = null
+        }
+    }
+
+    fun isNoteInWarningState(note: NoteBlock): Boolean {
+        val activeDragWarning = isOverlapWarning && (note === resizingNote || note === movingNote || note === blockingNote)
+        val flashWarning = (note === flashWarningNote) && System.currentTimeMillis() <= flashEndTime
+        return activeDragWarning || flashWarning
+    }
+
+    fun tryStartResize(row: Int, worldX: Float, cellWidth: Float, hitTolerancePx: Float): Boolean {
+        val target = placedNotes.findLast { note ->
+            val noteRightX = (note.step + note.length) * cellWidth
+            note.pitchIndex == row && abs(worldX - noteRightX) <= hitTolerancePx
+        } ?: return false
+
+        resizingNote = target
+        isOverlapWarning = false
+        blockingNote = null
+        return true
+    }
+
+    fun updateResize(worldX: Float, cellWidth: Float) {
+        val current = resizingNote ?: return
+        val noteStartX = current.step * cellWidth
+        val desiredSteps = ((worldX - noteStartX) / cellWidth).roundToInt()
+            .coerceIn(1, stepsCount - current.step)
+
+        val nextNote = placedNotes
+            .filter { it !== current && it.step > current.step }
+            .minByOrNull { it.step }
+
+        val maxAllowedSteps = if (nextNote != null) {
+            (nextNote.step - current.step).coerceAtLeast(1)
+        } else {
+            stepsCount - current.step
+        }
+
+        if (desiredSteps > maxAllowedSteps) {
+            current.length = maxAllowedSteps
+            isOverlapWarning = true
+            blockingNote = nextNote
+        } else {
+            current.length = desiredSteps
+            isOverlapWarning = false
+            blockingNote = null
+        }
+    }
+
+    fun endResize() {
+        resizingNote = null
+        isOverlapWarning = false
+        blockingNote = null
+    }
+
+    fun findNoteAt(row: Int, worldX: Float, cellWidth: Float): NoteBlock? {
+        return placedNotes.findLast { note ->
+            val leftX = note.step * cellWidth
+            val rightX = (note.step + note.length) * cellWidth
+            note.pitchIndex == row && worldX in leftX..rightX
+        }
+    }
+
+    fun findVibratoLaneNoteAt(worldX: Float, worldY: Float, cellWidth: Float, cellHeight: Float): NoteBlock? {
+        return placedNotes.findLast { note ->
+            val leftX = note.step * cellWidth
+            val rightX = (note.step + note.length) * cellWidth
+            val laneTop = (note.pitchIndex + 1) * cellHeight - 4f
+            val laneBottom = laneTop + (cellHeight * 0.44f).coerceIn(22f, 40f)
+            worldX in leftX..rightX && worldY in laneTop..laneBottom
+        }
+    }
+
+    fun startMove(note: NoteBlock, worldX: Float, cellWidth: Float) {
+        movingNote = note
+        moveGrabStepOffset = ((worldX / cellWidth) - note.step).coerceIn(0f, (note.length - 0.1f).coerceAtLeast(0f))
+        moveOrigPitch = note.pitchIndex
+        moveOrigStep = note.step
+        isOverlapWarning = false
+        blockingNote = null
+    }
+
+    fun updateMove(worldX: Float, worldY: Float, cellWidth: Float, cellHeight: Float): Boolean {
+        val current = movingNote ?: return false
+        val targetRow = (worldY / cellHeight).toInt().coerceIn(0, notesCount - 1)
+        val targetStep = ((worldX / cellWidth) - moveGrabStepOffset).roundToInt()
+            .coerceIn(0, (stepsCount - current.length).coerceAtLeast(0))
+
+        val targetEnd = targetStep + current.length
+        val colliding = placedNotes.find { other ->
+            other !== current && targetStep < (other.step + other.length) && targetEnd > other.step
+        }
+
+        val pitchChanged = current.pitchIndex != targetRow
+        current.pitchIndex = targetRow
+
+        if (colliding != null) {
+            isOverlapWarning = true
+            blockingNote = colliding
+        } else {
+            current.step = targetStep
+            isOverlapWarning = false
+            blockingNote = null
+        }
+        return pitchChanged
+    }
+
+    fun endMove() {
+        movingNote = null
+        isOverlapWarning = false
+        blockingNote = null
+    }
+
+    fun handleCellTap(row: Int, col: Int, defaultLen: Int = 2): TapAction {
+        if (row !in 0 until notesCount || col !in 0 until stepsCount) return TapAction.None
+
+        val exactNote = placedNotes.find {
+            it.pitchIndex == row && col in it.step until (it.step + it.length)
+        }
+        if (exactNote != null) {
+            return TapAction.EditNote(exactNote)
+        }
+
+        val newEnd = (col + defaultLen).coerceAtMost(stepsCount)
+        val colliding = placedNotes.find { other ->
+            val otherEnd = other.step + other.length
+            col < otherEnd && newEnd > other.step
+        }
+
+        if (colliding != null) {
+            flashWarningNote = colliding
+            flashEndTime = System.currentTimeMillis() + 380L
+            return TapAction.None
+        }
+
+        val note = NoteBlock(row, col, defaultLen, "ra")
+        placedNotes.add(note)
+        return TapAction.Created(72 - row, note.lyric)
+    }
+
+    fun removeNote(note: NoteBlock) {
+        placedNotes.remove(note)
+    }
+}
+
+----- FILE: app/src/main/java/com/vocadroid/app/PianoRollView.kt -----
+package com.vocadroid.app
+
+import android.content.Context
+import android.graphics.*
+import android.util.TypedValue
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
+import kotlin.math.abs
+import kotlin.math.max
+
+class PianoRollView(
+    context: Context,
+    private val onImportVoicebankClick: () -> Unit
+) : View(context) {
+
+    companion object {
+        private const val TOP_MIDI_NOTE = 84
+        private const val NOTES_COUNT = 37
+        private const val STEPS_COUNT = 64
+        private const val DEFAULT_BPM = 130f
+        private const val MIN_ZOOM = 0.55f
+        private const val MAX_ZOOM = 2.4f
+        private const val TOUCH_SLOP_DP = 5f
+    }
+
+    private enum class TouchMode {
+        IDLE,
+        PLAYING_PIANO,
+        DRAGGING_PLAYHEAD,
+        RESIZING_NOTE,
+        MOVING_NOTE,
+        PANNING,
+        ZOOM_LOCKED
+    }
+
+    private val baseKeyWidth = dpToPx(52f)
+    private val baseCellWidth = dpToPx(40f)
+    private val baseCellHeight = dpToPx(29f)
+    private val touchSlopPx = dpToPx(TOUCH_SLOP_DP)
+
+    private var scaleFactor = 1.0f
+    private var lastDragPreviewMs = 0L
+    private var hasCenteredInitialScroll = false
+    private val cellWidth get() = baseCellWidth * scaleFactor
+    private val cellHeight get() = baseCellHeight * scaleFactor
+
+    private val editor = PianoRollEditor(NOTES_COUNT, STEPS_COUNT)
+    private val retroConsole = RetroConsole(resources)
+    private val pianoAreaHeight get() = max(dpToPx(80f), height - retroConsole.heightPx)
+
+    private var isMenuExpanded = false
+    private var isVbBlocksOpen = false
+    private val vbBlocksPanelRect = android.graphics.RectF()
+    private val vbBlockHitList = mutableListOf<Pair<android.graphics.RectF, VoicebankInfo>>()
+    private val vbImportBlockRect = android.graphics.RectF()
+    private val menuButtonRect = RectF()
+    private val menuPanelRect = RectF()
+    private val importBtnRect = RectF()
+
+    private var scrollX = 0f
+    private var scrollY = 0f
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+
+    private var touchMode = TouchMode.IDLE
+    private var hasPannedBeyondSlop = false
+    private var activeKeyRow = -1
+
+    private var isPlaying = false
+    private var isTickerRunning = false
+    private var animGraceFrames = 0
+    private var pendingMoveNote: NoteBlock? = null
+    private var pendingMoveDownX = 0f
+    private var pendingMoveDownY = 0f
+    private var playheadStep = 0f
+    private var lastPlayedStepInt = -1
+    private val bpm = DEFAULT_BPM
+
+    private val noteNames = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+    private val reusableWavePath = Path()
+    private val reusableHeadPath = Path()
+
+    private val bgPaint = Paint().apply { color = Color.parseColor("#181820") }
+    private val gridPaint = Paint().apply { color = Color.parseColor("#2A2A35"); strokeWidth = dpToPx(1f) }
+    private val whiteKeyPaint = Paint().apply { color = Color.parseColor("#E8E8F0") }
+    private val blackKeyPaint = Paint().apply { color = Color.parseColor("#22222A") }
+    private val activeKeyPaint = Paint().apply { color = Color.parseColor("#39C5BB") }
+
+    private val notePaint = Paint().apply { color = Color.parseColor("#39C5BB"); isAntiAlias = true }
+    private val noteResizingPaint = Paint().apply { color = Color.parseColor("#5EF2E8"); isAntiAlias = true }
+    private val noteWarningPaint = Paint().apply { color = Color.parseColor("#D8FFFC"); isAntiAlias = true }
+    private val noteWarningBorderPaint = Paint().apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = dpToPx(1.5f)
+        isAntiAlias = true
+    }
+    private val resizeHandlePaint = Paint().apply { color = Color.parseColor("#B3FFFFFF"); isAntiAlias = true }
+    private val vibratoActivePaint = Paint().apply {
+        color = Color.parseColor("#FFD166")
+        style = Paint.Style.STROKE
+        strokeWidth = dpToPx(1.5f)
+        strokeCap = Paint.Cap.ROUND
+        isAntiAlias = true
+    }
+    private val vibratoInactivePaint = Paint().apply {
+        color = Color.parseColor("#66FFD166")
+        style = Paint.Style.STROKE
+        strokeWidth = dpToPx(1f)
+        pathEffect = DashPathEffect(floatArrayOf(dpToPx(3f), dpToPx(3f)), 0f)
+        isAntiAlias = true
+    }
+    private val vibratoLaneBgPaint = Paint().apply {
+        color = Color.parseColor("#26FFD166")
+        isAntiAlias = true
+    }
+
+    private val playheadPaint = Paint().apply { color = Color.parseColor("#FF4B5C"); strokeWidth = dpToPx(1.8f) }
+    private val textPaint = Paint().apply { color = Color.WHITE; textSize = spToPx(12f); isAntiAlias = true }
+    private val textDarkPaint = Paint().apply { color = Color.parseColor("#111117"); textSize = spToPx(12f); isFakeBoldText = true; isAntiAlias = true }
+    private val keyTextPaint = Paint().apply { color = Color.BLACK; textSize = spToPx(10f); isAntiAlias = true }
+    private val lockBadgePaint = Paint().apply { color = Color.parseColor("#CC39C5BB"); isAntiAlias = true }
+    private val lockTextPaint = Paint().apply { color = Color.BLACK; textSize = spToPx(11f); isFakeBoldText = true; isAntiAlias = true }
+
+    private val menuBgPaint = Paint().apply { color = Color.parseColor("#E616161F"); isAntiAlias = true }
+    private val menuStrokePaint = Paint().apply { color = Color.parseColor("#39C5BB"); style = Paint.Style.STROKE; strokeWidth = dpToPx(1.2f); isAntiAlias = true }
+    private val menuLinePaint = Paint().apply { color = Color.WHITE; strokeWidth = dpToPx(2f); strokeCap = Paint.Cap.ROUND; isAntiAlias = true }
+    private val menuItemBgPaint = Paint().apply { color = Color.parseColor("#2639C5BB"); isAntiAlias = true }
+    private val menuTitlePaint = Paint().apply { color = Color.parseColor("#48E5C2"); textSize = spToPx(13f); isFakeBoldText = true; isAntiAlias = true }
+    private val menuSubPaint = Paint().apply { color = Color.parseColor("#B0B0C0"); textSize = spToPx(11f); isAntiAlias = true }
+
+    private var lastFrameTime = System.nanoTime()
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            val now = System.nanoTime()
+            val dt = ((now - lastFrameTime) / 1_000_000_000f).coerceIn(0f, 0.1f)
+            lastFrameTime = now
+
+            retroConsole.updateAnimation(dt)
+            editor.updateTimers()
+
+            if (isPlaying) {
+                val stepsPerSec = (bpm / 60f) * 4f
+                playheadStep += stepsPerSec * dt
+                val currentStepInt = playheadStep.toInt()
+                if (currentStepInt != lastPlayedStepInt) {
+                    lastPlayedStepInt = currentStepInt
+                    val stepDurationSec = (60.0 / bpm) / 4.0
+                    editor.placedNotes.filter { it.step == currentStepInt }.forEach { note ->
+                        val prevNote = if (note.legatoEnabled) editor.placedNotes.firstOrNull { (it.step + it.length) == note.step } else null
+                        val nextNote = if (note.legatoEnabled) editor.placedNotes.firstOrNull { it.step == (note.step + note.length) && it.legatoEnabled } else null
+                        val prevMidi = prevNote?.let { TOP_MIDI_NOTE - it.pitchIndex } ?: -1
+                        val prevLyric = prevNote?.lyric ?: ""
+                        val overlapMs = if (note.legatoEnabled) note.legatoOverlapMs else 0f
+                        val portaMs = if (note.legatoEnabled && prevNote != null) note.portamentoMs else 0f
+                        val extraOverlapSec = if (nextNote != null) (nextNote.legatoOverlapMs / 1000.0) else 0.0
+                        SynthEngine.playNoteTone(
+                            TOP_MIDI_NOTE - note.pitchIndex,
+                            (stepDurationSec * note.length) + extraOverlapSec,
+                            note.lyric,
+                            note.vibratoEnabled,
+                            note.vibratoDepthCents,
+                            note.vibratoRateHz,
+                            note.vibratoStartRatio,
+                            prevMidi,
+                            prevLyric,
+                            nextNote != null,
+                            portaMs,
+                            overlapMs
+                        )
+                    }
+                }
+                if (playheadStep >= STEPS_COUNT) {
+                    playheadStep = 0f
+                    lastPlayedStepInt = -1
+                }
+            }
+
+            if (animGraceFrames > 0) animGraceFrames--
+
+            val shouldKeepRunning = isPlaying ||
+                animGraceFrames > 0 ||
+                editor.placedNotes.any { editor.isNoteInWarningState(it) }
+
+            invalidate()
+            if (shouldKeepRunning) {
+                postOnAnimation(this)
+            } else {
+                isTickerRunning = false
+            }
+        }
+    }
+
+    private fun wakeAnimationLoop(extraFrames: Int = 45) {
+        animGraceFrames = max(animGraceFrames, extraFrames)
+        if (!isTickerRunning) {
+            isTickerRunning = true
+            lastFrameTime = System.nanoTime()
+            postOnAnimation(ticker)
+        }
+    }
+
+    fun showDebugStatus(msg: String) {
+        retroConsole.applyVoicebank(VoicebankInfo(msg.take(38), null, java.io.File(""), emptyList()))
+        wakeAnimationLoop(60)
+    }
+
+    fun setVoicebank(info: VoicebankInfo) {
+        retroConsole.applyVoicebank(info)
+        SynthEngine.setVoicebank(info)
+        wakeAnimationLoop(90)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        SynthEngine.onStatusChanged = { msg -> post { showDebugStatus(msg) } }
+        wakeAnimationLoop(60)
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        removeCallbacks(ticker)
+        isTickerRunning = false
+    }
+
+    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            touchMode = TouchMode.ZOOM_LOCKED
+            hasPannedBeyondSlop = true
+            editor.endResize()
+            activeKeyRow = -1
+            return true
+        }
+
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            val oldScale = scaleFactor
+            scaleFactor = (scaleFactor * detector.scaleFactor).coerceIn(MIN_ZOOM, MAX_ZOOM)
+            val ratio = scaleFactor / oldScale
+            val focusX = detector.focusX - baseKeyWidth
+            val focusY = detector.focusY
+            scrollX = (scrollX + focusX) * ratio - focusX
+            scrollY = (scrollY + focusY) * ratio - focusY
+            clampScroll()
+            invalidate()
+            return true
+        }
+    })
+
+    private fun clampScroll() {
+        val maxScrollX = max(0f, STEPS_COUNT * cellWidth - (width - baseKeyWidth))
+        val maxScrollY = max(0f, NOTES_COUNT * cellHeight - pianoAreaHeight)
+        scrollX = scrollX.coerceIn(0f, maxScrollX)
+        scrollY = scrollY.coerceIn(0f, maxScrollY)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (!hasCenteredInitialScroll && pianoAreaHeight > 0f) {
+            hasCenteredInitialScroll = true
+            val c5Row = TOP_MIDI_NOTE - 72
+            scrollY = (c5Row * cellHeight) - (pianoAreaHeight * 0.45f)
+            clampScroll()
+        }
+        canvas.save()
+        canvas.clipRect(0f, 0f, width.toFloat(), pianoAreaHeight)
+        canvas.drawRect(0f, 0f, width.toFloat(), pianoAreaHeight, bgPaint)
+
+        canvas.save()
+        canvas.translate(baseKeyWidth - scrollX, -scrollY)
+
+        for (row in 0 until NOTES_COUNT) {
+            val y = row * cellHeight
+            canvas.drawLine(0f, y, STEPS_COUNT * cellWidth, y, gridPaint)
+        }
+        for (col in 0 until STEPS_COUNT) {
+            val x = col * cellWidth
+            canvas.drawLine(x, 0f, x, NOTES_COUNT * cellHeight, gridPaint)
+        }
+
+        val currentTextSize = (spToPx(11.5f) * scaleFactor).coerceIn(spToPx(8f), spToPx(18f))
+        textPaint.textSize = currentTextSize
+        textDarkPaint.textSize = currentTextSize
+
+        val noteInset = dpToPx(1.5f)
+        val cornerR = dpToPx(4f)
+
+        for (note in editor.placedNotes) {
+            val left = note.step * cellWidth + noteInset
+            val top = note.pitchIndex * cellHeight + noteInset
+            val right = (note.step + note.length) * cellWidth - noteInset
+            val bottom = (note.pitchIndex + 1) * cellHeight - noteInset
+
+            val isWarning = editor.isNoteInWarningState(note)
+            val paint = when {
+                isWarning -> noteWarningPaint
+                (note === editor.resizingNote || note === editor.movingNote) -> noteResizingPaint
+                else -> notePaint
+            }
+            canvas.drawRoundRect(left, top, right, bottom, cornerR, cornerR, paint)
+            if (isWarning) {
+                canvas.drawRoundRect(left, top, right, bottom, cornerR, cornerR, noteWarningBorderPaint)
+            }
+
+            val handleWidth = (dpToPx(5f) * scaleFactor).coerceIn(dpToPx(3.5f), dpToPx(8f))
+            val handleMargin = dpToPx(2f)
+            canvas.drawRoundRect(
+                right - handleWidth - handleMargin,
+                top + dpToPx(3f),
+                right - handleMargin,
+                bottom - dpToPx(3f),
+                dpToPx(2f),
+                dpToPx(2f),
+                resizeHandlePaint
+            )
+
+            val labelPaint = if (isWarning) textDarkPaint else textPaint
+            canvas.drawText(note.lyric, left + dpToPx(5f), bottom - cellHeight * 0.28f, labelPaint)
+
+            val laneTop = bottom + dpToPx(1f)
+            val laneHeight = (cellHeight * 0.36f).coerceIn(dpToPx(7f), dpToPx(14f))
+            val laneMidY = laneTop + laneHeight * 0.5f
+            val waveLeft = left + dpToPx(2f)
+            val waveRight = right - dpToPx(2f)
+            val waveWidth = (waveRight - waveLeft).coerceAtLeast(dpToPx(3f))
+
+            reusableWavePath.reset()
+            if (note.vibratoEnabled) {
+                canvas.drawRoundRect(waveLeft, laneTop, waveRight, laneTop + laneHeight, dpToPx(2.5f), dpToPx(2.5f), vibratoLaneBgPaint)
+                val startX = waveLeft + waveWidth * note.vibratoStartRatio.coerceIn(0f, 0.85f)
+                reusableWavePath.moveTo(waveLeft, laneMidY)
+                reusableWavePath.lineTo(startX, laneMidY)
+
+                val activeW = (waveRight - startX).coerceAtLeast(1f)
+                val noteSec = ((60f / bpm) / 4f) * note.length
+                val totalCycles = (note.vibratoRateHz * noteSec).coerceIn(1.5f, 18f)
+                val ampPx = ((note.vibratoDepthCents / 100f) * (laneHeight * 0.44f)).coerceIn(dpToPx(1f), laneHeight * 0.46f)
+                val samples = (activeW / dpToPx(1.5f)).toInt().coerceIn(12, 160)
+
+                for (s in 0..samples) {
+                    val t = s.toFloat() / samples
+                    val env = (t * 4f).coerceIn(0f, 1f)
+                    val x = startX + t * activeW
+                    val y = laneMidY - kotlin.math.sin(t * totalCycles * 2.0 * Math.PI).toFloat() * ampPx * env
+                    reusableWavePath.lineTo(x, y)
+                }
+                canvas.drawPath(reusableWavePath, vibratoActivePaint)
+            } else {
+                val cycles = (note.length * 1.5f).coerceAtLeast(2f)
+                val samples = (waveWidth / dpToPx(2f)).toInt().coerceIn(8, 80)
+                for (s in 0..samples) {
+                    val t = s.toFloat() / samples
+                    val x = waveLeft + t * waveWidth
+                    val y = laneMidY - kotlin.math.sin(t * cycles * 2.0 * Math.PI).toFloat() * dpToPx(1.2f)
+                    if (s == 0) reusableWavePath.moveTo(x, y) else reusableWavePath.lineTo(x, y)
+                }
+                canvas.drawPath(reusableWavePath, vibratoInactivePaint)
+            }
+        }
+
+        val px = playheadStep * cellWidth
+        canvas.drawLine(px, 0f, px, NOTES_COUNT * cellHeight, playheadPaint)
+        val headR = dpToPx(9f)
+        reusableHeadPath.reset()
+        reusableHeadPath.moveTo(px - headR, scrollY)
+        reusableHeadPath.lineTo(px + headR, scrollY)
+        reusableHeadPath.lineTo(px, scrollY + headR * 1.4f)
+        reusableHeadPath.close()
+        canvas.drawPath(reusableHeadPath, playheadPaint)
+        canvas.restore()
+
+        canvas.save()
+        canvas.translate(0f, -scrollY)
+        keyTextPaint.textSize = (spToPx(10f) * scaleFactor).coerceIn(spToPx(7f), spToPx(15f))
+        val keyDivider = dpToPx(1f)
+        for (row in 0 until NOTES_COUNT) {
+            val y = row * cellHeight
+            val midiNote = TOP_MIDI_NOTE - row
+            val name = noteNames[midiNote % 12]
+            val isBlack = name.contains("#")
+            val isPressed = (row == activeKeyRow)
+            val paintToUse = when {
+                isPressed -> activeKeyPaint
+                isBlack -> blackKeyPaint
+                else -> whiteKeyPaint
+            }
+            canvas.drawRect(0f, y, baseKeyWidth, y + cellHeight - keyDivider, paintToUse)
+            keyTextPaint.color = if (isBlack && !isPressed) Color.WHITE else Color.BLACK
+            canvas.drawText("$name${midiNote / 12 - 1}", dpToPx(6f), y + cellHeight * 0.65f, keyTextPaint)
+        }
+        canvas.restore()
+
+        drawTopMenu(canvas)
+
+        if (touchMode == TouchMode.ZOOM_LOCKED) {
+            val badgeW = dpToPx(102f)
+            val badgeH = dpToPx(24f)
+            val gap = dpToPx(8f)
+            val topBadge = dpToPx(12f)
+            val left = menuButtonRect.left - badgeW - gap
+            canvas.drawRoundRect(left, topBadge, menuButtonRect.left - gap, topBadge + badgeH, dpToPx(8f), dpToPx(8f), lockBadgePaint)
+            canvas.drawText("ZOOM (${String.format("%.1f", scaleFactor)}x)", left + dpToPx(10f), topBadge + dpToPx(16f), lockTextPaint)
+        }
+        canvas.restore()
+
+        retroConsole.draw(canvas, pianoAreaHeight, width.toFloat(), height.toFloat(), isPlaying)
+        if (isVbBlocksOpen) drawVoicebankBlocksCanvas(canvas)
+    }
+
+    private fun drawTopMenu(canvas: Canvas) {
+        val margin = dpToPx(12f)
+        val btnSize = dpToPx(42f)
+        menuButtonRect.set(width - margin - btnSize, margin, width - margin, margin + btnSize)
+
+        canvas.drawRoundRect(menuButtonRect, dpToPx(10f), dpToPx(10f), menuBgPaint)
+        canvas.drawRoundRect(menuButtonRect, dpToPx(10f), dpToPx(10f), menuStrokePaint)
+
+        val cx = menuButtonRect.centerX()
+        val cy = menuButtonRect.centerY()
+        val halfW = dpToPx(10f)
+        val offsetY = dpToPx(6f)
+        canvas.drawLine(cx - halfW, cy - offsetY, cx + halfW, cy - offsetY, menuLinePaint)
+        canvas.drawLine(cx - halfW, cy, cx + halfW, cy, menuLinePaint)
+        canvas.drawLine(cx - halfW, cy + offsetY, cx + halfW, cy + offsetY, menuLinePaint)
+
+        if (isMenuExpanded) {
+            val panelW = dpToPx(240f)
+            val panelH = dpToPx(125f)
+            val panelTop = menuButtonRect.bottom + dpToPx(8f)
+            menuPanelRect.set(width - margin - panelW, panelTop, width - margin, panelTop + panelH)
+
+            canvas.drawRoundRect(menuPanelRect, dpToPx(12f), dpToPx(12f), menuBgPaint)
+            canvas.drawRoundRect(menuPanelRect, dpToPx(12f), dpToPx(12f), menuStrokePaint)
+
+            val pad = dpToPx(12f)
+            canvas.drawText("PARÁMETROS", menuPanelRect.left + pad, menuPanelRect.top + dpToPx(24f), menuTitlePaint)
+
+            importBtnRect.set(
+                menuPanelRect.left + pad,
+                menuPanelRect.top + dpToPx(36f),
+                menuPanelRect.right - pad,
+                menuPanelRect.bottom - pad
+            )
+            canvas.drawRoundRect(importBtnRect, dpToPx(8f), dpToPx(8f), menuItemBgPaint)
+            canvas.drawRoundRect(importBtnRect, dpToPx(8f), dpToPx(8f), menuStrokePaint)
+
+            canvas.drawText("+ Importar Voicebank (.zip/.rar)", importBtnRect.left + dpToPx(10f), importBtnRect.top + dpToPx(28f), menuTitlePaint)
+            canvas.drawText("Extrae imagen y nombre al deck", importBtnRect.left + dpToPx(10f), importBtnRect.top + dpToPx(50f), menuSubPaint)
+        }
+    }
+
+    private fun triggerPianoKeyAt(y: Float) {
+        val row = ((y + scrollY) / cellHeight).toInt()
+        if (row in 0 until NOTES_COUNT && row != activeKeyRow) {
+            activeKeyRow = row
+            SynthEngine.playReferenceTone(TOP_MIDI_NOTE - row, 0.30)
+            invalidate()
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (menuButtonRect.contains(event.x, event.y)) {
+                isMenuExpanded = !isMenuExpanded
+                invalidate()
+                return true
+            }
+            if (isMenuExpanded) {
+                if (importBtnRect.contains(event.x, event.y)) {
+                    isMenuExpanded = false
+                    invalidate()
+                    onImportVoicebankClick()
+                } else if (!menuPanelRect.contains(event.x, event.y)) {
+                    isMenuExpanded = false
+                    invalidate()
+                }
+                return true
+            }
+            if (event.y >= pianoAreaHeight) {
+                if (retroConsole.redWheelBounds.contains(event.x, event.y)) {
+                    isPlaying = !isPlaying
+                    if (isPlaying) {
+                        lastPlayedStepInt = -1
+                        wakeAnimationLoop()
+                    }
+                    invalidate()
+                } else if (retroConsole.rewindButtonBounds.contains(event.x, event.y)) {
+                    playheadStep = 0f
+                    lastPlayedStepInt = -1
+                    invalidate()
+                } else if (event.x > retroConsole.rewindButtonBounds.right) {
+                    isVbBlocksOpen = !isVbBlocksOpen
+                    invalidate()
+                }
+                return true
+            }
+            if (event.x <= baseKeyWidth) {
+                touchMode = TouchMode.PLAYING_PIANO
+                triggerPianoKeyAt(event.y)
+                return true
+            }
+
+            val worldX = event.x - baseKeyWidth + scrollX
+            val playheadWorldX = playheadStep * cellWidth
+            if (abs(worldX - playheadWorldX) <= dpToPx(24f)) {
+                touchMode = TouchMode.DRAGGING_PLAYHEAD
+                invalidate()
+                return true
+            }
+
+            val row = ((event.y + scrollY) / cellHeight).toInt()
+            if (editor.tryStartResize(row, worldX, cellWidth, dpToPx(22f))) {
+                touchMode = TouchMode.RESIZING_NOTE
+                invalidate()
+                return true
+            }
+
+            val hitNote = editor.findNoteAt(row, worldX, cellWidth)
+            if (hitNote != null) {
+                touchMode = TouchMode.MOVING_NOTE
+                pendingMoveNote = hitNote
+                pendingMoveDownX = event.x
+                pendingMoveDownY = event.y
+                return true
+            }
+
+            touchMode = TouchMode.PANNING
+            lastTouchX = event.x
+            lastTouchY = event.y
+            hasPannedBeyondSlop = false
+        }
+
+        when (touchMode) {
+            TouchMode.DRAGGING_PLAYHEAD -> {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_MOVE -> {
+                        val worldX = event.x - baseKeyWidth + scrollX
+                        playheadStep = (worldX / cellWidth).coerceIn(0f, (STEPS_COUNT - 1).toFloat())
+                        lastPlayedStepInt = playheadStep.toInt() - 1
+                        invalidate()
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        touchMode = TouchMode.IDLE
+                        invalidate()
+                    }
+                }
+                return true
+            }
+
+            TouchMode.RESIZING_NOTE -> {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_MOVE -> {
+                        val worldX = event.x - baseKeyWidth + scrollX
+                        editor.updateResize(worldX, cellWidth)
+                        invalidate()
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        editor.endResize()
+                        touchMode = TouchMode.IDLE
+                        wakeAnimationLoop(45)
+                        invalidate()
+                    }
+                }
+                return true
+            }
+
+            TouchMode.MOVING_NOTE -> {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_MOVE -> {
+                        val worldX = event.x - baseKeyWidth + scrollX
+                        val worldY = event.y + scrollY
+                        if (editor.movingNote == null && pendingMoveNote != null) {
+                            if (abs(event.x - pendingMoveDownX) > touchSlopPx || abs(event.y - pendingMoveDownY) > touchSlopPx) {
+                                editor.startMove(pendingMoveNote!!, worldX, cellWidth)
+                                pendingMoveNote = null
+                            }
+                        }
+                        editor.movingNote?.let { moving ->
+                            val pitchChanged = editor.updateMove(worldX, worldY, cellWidth, cellHeight)
+                            if (pitchChanged) {
+                                if (touchMode != TouchMode.MOVING_NOTE && System.currentTimeMillis() - lastDragPreviewMs > 95L) { lastDragPreviewMs = System.currentTimeMillis(); SynthEngine.playNoteTone(TOP_MIDI_NOTE - moving.pitchIndex, 0.14, moving.lyric) }
+                            }
+                            invalidate()
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        val tappedNote = pendingMoveNote
+                        pendingMoveNote = null
+                        if (editor.movingNote != null) {
+                            editor.endMove()
+                            wakeAnimationLoop(45)
+                        } else if (tappedNote != null && event.actionMasked == MotionEvent.ACTION_UP) {
+                            showLyricEditorDialog(tappedNote)
+                        }
+                        touchMode = TouchMode.IDLE
+                        invalidate()
+                    }
+                }
+                return true
+            }
+
+            TouchMode.PLAYING_PIANO -> {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_MOVE -> if (event.y < pianoAreaHeight) triggerPianoKeyAt(event.y)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        touchMode = TouchMode.IDLE
+                        activeKeyRow = -1
+                        invalidate()
+                    }
+                }
+                return true
+            }
+
+            TouchMode.PANNING, TouchMode.ZOOM_LOCKED -> {
+                scaleDetector.onTouchEvent(event)
+                if (event.pointerCount >= 2) {
+                    touchMode = TouchMode.ZOOM_LOCKED
+                    hasPannedBeyondSlop = true
+                }
+
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_POINTER_UP -> {
+                        val remainingIndex = if (event.actionIndex == 0) 1 else 0
+                        if (remainingIndex < event.pointerCount) {
+                            lastTouchX = event.getX(remainingIndex)
+                            lastTouchY = event.getY(remainingIndex)
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (!scaleDetector.isInProgress && event.pointerCount < 2) {
+                            val dx = event.x - lastTouchX
+                            val dy = event.y - lastTouchY
+                            if (abs(dx) > touchSlopPx || abs(dy) > touchSlopPx) {
+                                hasPannedBeyondSlop = true
+                                scrollX -= dx
+                                scrollY -= dy
+                                clampScroll()
+                                lastTouchX = event.x
+                                lastTouchY = event.y
+                                invalidate()
+                            }
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (touchMode == TouchMode.PANNING && !hasPannedBeyondSlop && event.x > baseKeyWidth && event.y < pianoAreaHeight) {
+                            val worldX = event.x - baseKeyWidth + scrollX
+                            val worldY = event.y + scrollY
+                            val vibNote = editor.findVibratoLaneNoteAt(worldX, worldY, cellWidth, cellHeight)
+                            if (vibNote != null) {
+                                showVibratoEditorDialog(vibNote)
+                            } else {
+                                val col = (worldX / cellWidth).toInt()
+                                val row = (worldY / cellHeight).toInt()
+                                when (val action = editor.handleCellTap(row, col)) {
+                                    is TapAction.Created -> {
+                                        if (touchMode != TouchMode.MOVING_NOTE && System.currentTimeMillis() - lastDragPreviewMs > 95L) { lastDragPreviewMs = System.currentTimeMillis(); SynthEngine.playNoteTone(action.midiNote, 0.26, action.lyric) }
+                                        postDelayed({ showDebugStatus(SynthEngine.lastDebugStatus) }, 120)
+                                    }
+                                    is TapAction.EditNote -> {
+                                        showLyricEditorDialog(action.note)
+                                    }
+                                    TapAction.None -> {}
+                                }
+                                wakeAnimationLoop(45)
+                            }
+                        }
+                        touchMode = TouchMode.IDLE
+                        hasPannedBeyondSlop = false
+                        invalidate()
+                    }
+                }
+                return true
+            }
+
+            TouchMode.IDLE -> return super.onTouchEvent(event)
+        }
+    }
+
+    private fun showVibratoEditorDialog(note: NoteBlock) {
+        val ctx = context
+        val pad = dpToPx(16f).toInt()
+        val root = android.widget.LinearLayout(ctx).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+        }
+
+        val toggleSwitch = android.widget.Switch(ctx).apply {
+            text = "Activar Vibrato (Ondulación)"
+            isChecked = note.vibratoEnabled
+            textSize = 16f
+        }
+        root.addView(toggleSwitch)
+
+        val depthLabel = android.widget.TextView(ctx).apply {
+            text = "Profundidad (Amplitud): ${note.vibratoDepthCents.toInt()} cents"
+            setPadding(0, dpToPx(12f).toInt(), 0, dpToPx(4f).toInt())
+        }
+        val depthSeek = android.widget.SeekBar(ctx).apply {
+            max = 120
+            progress = note.vibratoDepthCents.toInt().coerceIn(10, 120)
+        }
+        root.addView(depthLabel)
+        root.addView(depthSeek)
+
+        val rateLabel = android.widget.TextView(ctx).apply {
+            text = "Velocidad (Frecuencia): ${"%.1f".format(note.vibratoRateHz)} Hz"
+            setPadding(0, dpToPx(12f).toInt(), 0, dpToPx(4f).toInt())
+        }
+        val rateSeek = android.widget.SeekBar(ctx).apply {
+            max = 70
+            progress = ((note.vibratoRateHz - 2.0f) * 10f).toInt().coerceIn(0, 70)
+        }
+        root.addView(rateLabel)
+        root.addView(rateSeek)
+
+        val startLabel = android.widget.TextView(ctx).apply {
+            text = "Inicio en la nota: ${(note.vibratoStartRatio * 100).toInt()}%"
+            setPadding(0, dpToPx(12f).toInt(), 0, dpToPx(4f).toInt())
+        }
+        val startSeek = android.widget.SeekBar(ctx).apply {
+            max = 80
+            progress = (note.vibratoStartRatio * 100f).toInt().coerceIn(0, 80)
+        }
+        root.addView(startLabel)
+        root.addView(startSeek)
+
+        val legatoSwitch = android.widget.Switch(ctx).apply {
+            text = "Unión Legato V4 (Transición continua)"
+            isChecked = note.legatoEnabled
+            textSize = 15f
+            setPadding(0, dpToPx(16f).toInt(), 0, dpToPx(4f).toInt())
+        }
+        root.addView(legatoSwitch)
+
+        val portaLabel = android.widget.TextView(ctx).apply {
+            text = "Portamento (Deslizamiento): ${note.portamentoMs.toInt()} ms"
+            setPadding(0, dpToPx(8f).toInt(), 0, dpToPx(4f).toInt())
+        }
+        val portaSeek = android.widget.SeekBar(ctx).apply { max = 150; progress = note.portamentoMs.toInt().coerceIn(0, 150) }
+        root.addView(portaLabel); root.addView(portaSeek)
+
+        val overlapLabel = android.widget.TextView(ctx).apply {
+            text = "Solapamiento (Overlap): ${note.legatoOverlapMs.toInt()} ms"
+            setPadding(0, dpToPx(8f).toInt(), 0, dpToPx(4f).toInt())
+        }
+        val overlapSeek = android.widget.SeekBar(ctx).apply { max = 90; progress = note.legatoOverlapMs.toInt().coerceIn(0, 90) }
+        root.addView(overlapLabel); root.addView(overlapSeek)
+
+        fun syncAndRedraw() {
+            note.vibratoEnabled = toggleSwitch.isChecked
+            note.vibratoDepthCents = depthSeek.progress.coerceAtLeast(10).toFloat()
+            note.vibratoRateHz = 2.0f + (rateSeek.progress / 10f)
+            note.vibratoStartRatio = startSeek.progress / 100f
+            note.legatoEnabled = legatoSwitch.isChecked
+            note.portamentoMs = portaSeek.progress.toFloat()
+            note.legatoOverlapMs = overlapSeek.progress.toFloat()
+            depthLabel.text = "Profundidad (Amplitud): ${note.vibratoDepthCents.toInt()} cents"
+            rateLabel.text = "Velocidad (Frecuencia): ${"%.1f".format(note.vibratoRateHz)} Hz"
+            startLabel.text = "Inicio en la nota: ${(note.vibratoStartRatio * 100).toInt()}%"
+            portaLabel.text = "Portamento (Deslizamiento): ${note.portamentoMs.toInt()} ms"
+            overlapLabel.text = "Solapamiento (Overlap): ${note.legatoOverlapMs.toInt()} ms"
+            invalidate()
+        }
+
+        toggleSwitch.setOnCheckedChangeListener { _, _ -> syncAndRedraw() }
+        legatoSwitch.setOnCheckedChangeListener { _, _ -> syncAndRedraw() }
+        val seekListener = object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                if (fromUser && !toggleSwitch.isChecked) toggleSwitch.isChecked = true
+                syncAndRedraw()
+            }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        }
+        val legatoSeekListener = object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                if (fromUser && !legatoSwitch.isChecked) legatoSwitch.isChecked = true
+                syncAndRedraw()
+            }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        }
+        depthSeek.setOnSeekBarChangeListener(seekListener)
+        rateSeek.setOnSeekBarChangeListener(seekListener)
+        startSeek.setOnSeekBarChangeListener(seekListener)
+        portaSeek.setOnSeekBarChangeListener(legatoSeekListener)
+        overlapSeek.setOnSeekBarChangeListener(legatoSeekListener)
+
+        android.app.AlertDialog.Builder(ctx)
+            .setTitle("Expresión V4 — '${note.lyric}'")
+            .setView(root)
+            .setNeutralButton("Escuchar") { _, _ ->
+                syncAndRedraw()
+                val stepSec = (60.0 / bpm) / 4.0
+                if (touchMode != TouchMode.MOVING_NOTE && System.currentTimeMillis() - lastDragPreviewMs > 95L) { lastDragPreviewMs = System.currentTimeMillis(); SynthEngine.playNoteTone(
+                    TOP_MIDI_NOTE - note.pitchIndex,
+                    (stepSec * note.length).coerceAtLeast(0.55),
+                    note.lyric,
+                    note.vibratoEnabled,
+                    note.vibratoDepthCents,
+                    note.vibratoRateHz,
+                    note.vibratoStartRatio,
+                    isPreview = true
+                ) }
+            }
+            .setPositiveButton("Listo") { _, _ ->
+                syncAndRedraw()
+            }
+            .show()
+    }
+
+    private fun showLyricEditorDialog(note: NoteBlock) {
+        val ctx = context
+        val phonemes = SynthEngine.getAvailableRomajiPhonemes()
+        val rootLayout = android.widget.LinearLayout(ctx).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            val pad = dpToPx(14f).toInt()
+            setPadding(pad, pad, pad, pad)
+        }
+        val input = android.widget.EditText(ctx).apply {
+            setText(note.lyric)
+            hint = "Ej: ra, shi, a, ka, ru, nya..."
+            setSingleLine(true)
+        }
+        rootLayout.addView(input)
+
+        val scroll = android.widget.ScrollView(ctx).apply {
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                dpToPx(240f).toInt()
+            )
+        }
+        val gridContainer = android.widget.LinearLayout(ctx).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+        }
+        scroll.addView(gridContainer)
+        rootLayout.addView(scroll)
+
+        val dialog = android.app.AlertDialog.Builder(ctx)
+            .setTitle("Fonemas disponibles (${phonemes.size})")
+            .setView(rootLayout)
+            .setPositiveButton("Aplicar") { _, _ ->
+                val clean = input.text.toString().trim().ifEmpty { "ra" }
+                note.lyric = clean
+                if (touchMode != TouchMode.MOVING_NOTE && System.currentTimeMillis() - lastDragPreviewMs > 95L) { lastDragPreviewMs = System.currentTimeMillis(); SynthEngine.playNoteTone(TOP_MIDI_NOTE - note.pitchIndex, 0.24, clean) }
+                invalidate()
+            }
+            .setNeutralButton("Eliminar") { _, _ ->
+                editor.removeNote(note)
+                invalidate()
+            }
+            .setNegativeButton("Cancelar", null)
+            .create()
+
+        phonemes.chunked(5).forEach { rowItems ->
+            val row = android.widget.LinearLayout(ctx).apply {
+                orientation = android.widget.LinearLayout.HORIZONTAL
+            }
+            rowItems.forEach { syl ->
+                val btn = android.widget.Button(ctx).apply {
+                    text = syl
+                    textSize = 11f
+                    setPadding(2, 2, 2, 2)
+                    layoutParams = android.widget.LinearLayout.LayoutParams(
+                        0,
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                        1f
+                    )
+                    setOnClickListener {
+                        note.lyric = syl
+                        if (touchMode != TouchMode.MOVING_NOTE && System.currentTimeMillis() - lastDragPreviewMs > 95L) { lastDragPreviewMs = System.currentTimeMillis(); SynthEngine.playNoteTone(TOP_MIDI_NOTE - note.pitchIndex, 0.24, syl) }
+                        invalidate()
+                        dialog.dismiss()
+                    }
+                }
+                row.addView(btn)
+            }
+            gridContainer.addView(row)
+        }
+
+        dialog.show()
+    }
+
+    private fun dpToPx(dp: Float): Float =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, resources.displayMetrics)
+
+    private fun spToPx(sp: Float): Float =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, resources.displayMetrics)
+
+    private fun drawVoicebankBlocksCanvas(canvas: android.graphics.Canvas) {
+        val saved = VoicebankManager.listSavedVoicebanks(context)
+        val margin = dpToPx(14f)
+        val cardH = dpToPx(54f)
+        val gap = dpToPx(8f)
+        val headerH = dpToPx(34f)
+        val importH = dpToPx(44f)
+        val maxPanelH = pianoAreaHeight - margin * 2f
+        val desiredH = headerH + saved.size * (cardH + gap) + importH + dpToPx(14f)
+        val panelH = desiredH.coerceAtMost(maxPanelH).coerceAtLeast(headerH + importH + dpToPx(20f))
+        val panelBottom = pianoAreaHeight - dpToPx(6f)
+        val panelTop = (panelBottom - panelH).coerceAtLeast(margin)
+
+        vbBlocksPanelRect.set(margin, panelTop, width - margin, panelBottom)
+
+        val panelBg = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.parseColor("#F5111117")
+        }
+        val panelBorder = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.parseColor("#48E5C2")
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = dpToPx(1.8f)
+        }
+        canvas.drawRoundRect(vbBlocksPanelRect, dpToPx(12f), dpToPx(12f), panelBg)
+        canvas.drawRoundRect(vbBlocksPanelRect, dpToPx(12f), dpToPx(12f), panelBorder)
+
+        val titlePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.parseColor("#48E5C2")
+            textSize = dpToPx(12.5f)
+            typeface = android.graphics.Typeface.MONOSPACE
+            isFakeBoldText = true
+        }
+        canvas.drawText("BLOQUES DE VOZ (${saved.size})", vbBlocksPanelRect.left + dpToPx(14f), panelTop + dpToPx(23f), titlePaint)
+
+        vbBlockHitList.clear()
+        var curY = panelTop + headerH
+        val innerLeft = vbBlocksPanelRect.left + dpToPx(10f)
+        val innerRight = vbBlocksPanelRect.right - dpToPx(10f)
+        val maxCardsBottom = panelBottom - importH - dpToPx(14f)
+
+        val namePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.parseColor("#F5F7FA")
+            textSize = dpToPx(13f)
+            isFakeBoldText = true
+        }
+        val subPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = dpToPx(10.5f)
+            typeface = android.graphics.Typeface.MONOSPACE
+        }
+
+        for (vb in saved) {
+            if (curY + cardH > maxCardsBottom) break
+            val rect = android.graphics.RectF(innerLeft, curY, innerRight, curY + cardH)
+            vbBlockHitList.add(rect to vb)
+            val isCurrent = vb.name == retroConsole.voicebankName
+
+            val cardBg = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.parseColor(if (isCurrent) "#182C32" else "#1B1D26")
+            }
+            val cardStroke = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.parseColor(if (isCurrent) "#48E5C2" else "#353545")
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = dpToPx(if (isCurrent) 2f else 1f)
+            }
+            canvas.drawRoundRect(rect, dpToPx(8f), dpToPx(8f), cardBg)
+            canvas.drawRoundRect(rect, dpToPx(8f), dpToPx(8f), cardStroke)
+
+            val thumbRect = android.graphics.RectF(rect.left + dpToPx(6f), rect.top + dpToPx(6f), rect.left + dpToPx(68f), rect.bottom - dpToPx(6f))
+            val bmp = vb.banner ?: retroConsole.voicebankBanner
+            canvas.save()
+            val clip = android.graphics.Path().apply { addRoundRect(thumbRect, dpToPx(5f), dpToPx(5f), android.graphics.Path.Direction.CW) }
+            canvas.clipPath(clip)
+            canvas.drawBitmap(bmp, null, thumbRect, android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+            canvas.restore()
+
+            val cleanName = vb.name.removePrefix("VOICEBANK // ").trim()
+            val textX = thumbRect.right + dpToPx(10f)
+            canvas.drawText(cleanName.take(26), textX, rect.top + dpToPx(23f), namePaint)
+            subPaint.color = android.graphics.Color.parseColor(if (isCurrent) "#48E5C2" else "#9BA1B0")
+            val statusTxt = if (isCurrent) "● ACTIVO · ${vb.wavFiles.size} WAV" else "${vb.wavFiles.size} WAV"
+            canvas.drawText(statusTxt, textX, rect.top + dpToPx(41f), subPaint)
+
+            curY += cardH + gap
+        }
+
+        val impTop = panelBottom - importH - dpToPx(8f)
+        vbImportBlockRect.set(innerLeft, impTop, innerRight, panelBottom - dpToPx(8f))
+        val impBg = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.parseColor("#0B1618")
+        }
+        canvas.drawRoundRect(vbImportBlockRect, dpToPx(8f), dpToPx(8f), impBg)
+        canvas.drawRoundRect(vbImportBlockRect, dpToPx(8f), dpToPx(8f), panelBorder)
+        titlePaint.textAlign = android.graphics.Paint.Align.CENTER
+        canvas.drawText("+ IMPORTAR CARPETA O ARCHIVO DE VOZ", vbImportBlockRect.centerX(), vbImportBlockRect.centerY() + dpToPx(4f), titlePaint)
+    }
+
+}
+
+----- FILE: app/src/main/java/com/vocadroid/app/RetroConsole.kt -----
+package com.vocadroid.app
+
+import android.content.res.Resources
+import android.graphics.*
+import android.util.TypedValue
+
+class RetroConsole(private val resources: Resources) {
+    val heightPx = dpToPx(135f)
+    val redWheelBounds = RectF()
+    val rewindButtonBounds = RectF()
+
+    var marqueeOffset = 0f
+    var voicebankName = "VOCADROID // SIN VOICEBANK [TOCA ≡]"
+    var voicebankBanner: Bitmap = createDefaultVoicebankArt()
+
+    private val bgPaint = Paint().apply { color = Color.parseColor("#111117") }
+    private val borderPaint = Paint().apply { color = Color.parseColor("#353545"); strokeWidth = 3f }
+    private val wheelIconPaint = Paint().apply { color = Color.parseColor("#F5F7FA"); style = Paint.Style.FILL; isAntiAlias = true }
+    private val slotFramePaint = Paint().apply { color = Color.parseColor("#3A3D48"); style = Paint.Style.STROKE; strokeWidth = 4f; isAntiAlias = true }
+    private val lcdBgPaint = Paint().apply { color = Color.parseColor("#0B1618"); isAntiAlias = true }
+    private val lcdTextPaint = Paint().apply {
+        color = Color.parseColor("#48E5C2")
+        textSize = spToPx(13f)
+        typeface = Typeface.MONOSPACE
+        isFakeBoldText = true
+        isAntiAlias = true
+    }
+
+    fun applyVoicebank(info: VoicebankInfo) {
+        voicebankName = info.name
+        marqueeOffset = 0f
+        if (info.banner != null) {
+            voicebankBanner = info.banner
+        }
+    }
+
+    fun updateAnimation(dt: Float) {
+        marqueeOffset -= dpToPx(28f) * dt
+        val singleWidth = lcdTextPaint.measureText(voicebankName)
+        val gapText = dpToPx(36f)
+        if (marqueeOffset <= -(singleWidth + gapText)) {
+            marqueeOffset = 0f
+        }
+    }
+
+    fun draw(canvas: Canvas, topY: Float, viewWidth: Float, viewHeight: Float, isPlaying: Boolean) {
+        canvas.drawRect(0f, topY, viewWidth, viewHeight, bgPaint)
+        canvas.drawLine(0f, topY, viewWidth, topY, borderPaint)
+
+        val centerY = topY + heightPx / 2f
+
+        // 1. Rueda roja estilo hardware 2000s (bisel gris metálico + vidrio rojo oscuro brillante)
+        val wheelRadius = dpToPx(33f)
+        val outerBezelRadius = wheelRadius + dpToPx(7f)
+        val wheelCx = dpToPx(58f)
+
+        redWheelBounds.set(
+            wheelCx - outerBezelRadius - dpToPx(6f),
+            centerY - outerBezelRadius - dpToPx(6f),
+            wheelCx + outerBezelRadius + dpToPx(6f),
+            centerY + outerBezelRadius + dpToPx(6f)
+        )
+
+        // Bisel exterior gris metálico con luz superior y sombra inferior
+        val bezelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                wheelCx, centerY - outerBezelRadius,
+                wheelCx, centerY + outerBezelRadius,
+                intArrayOf(Color.parseColor("#C2C6D0"), Color.parseColor("#6E7380"), Color.parseColor("#2E3138")),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawCircle(wheelCx, centerY, outerBezelRadius, bezelPaint)
+
+        // Ranura oscura interior entre el aro gris y el botón
+        val innerWellPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#141519") }
+        canvas.drawCircle(wheelCx, centerY, wheelRadius + dpToPx(2f), innerWellPaint)
+
+        // Cuerpo circular rojo oscuro profundo (degradado radial)
+        val redBasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                wheelCx, centerY - wheelRadius * 0.25f,
+                wheelRadius * 1.15f,
+                if (isPlaying)
+                    intArrayOf(Color.parseColor("#E62E3D"), Color.parseColor("#7A0A14"), Color.parseColor("#380207"))
+                else
+                    intArrayOf(Color.parseColor("#B81D2A"), Color.parseColor("#5E0710"), Color.parseColor("#290105")),
+                floatArrayOf(0f, 0.65f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawCircle(wheelCx, centerY, wheelRadius, redBasePaint)
+
+        // Reflejo curvo blanco superior tipo cristal/plástico 2000s
+        canvas.save()
+        val clipCircle = Path().apply { addCircle(wheelCx, centerY, wheelRadius - dpToPx(1.5f), Path.Direction.CW) }
+        canvas.clipPath(clipCircle)
+
+        val glossRect = RectF(
+            wheelCx - wheelRadius * 0.85f,
+            centerY - wheelRadius * 0.96f,
+            wheelCx + wheelRadius * 0.85f,
+            centerY + wheelRadius * 0.08f
+        )
+        val glossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                wheelCx, glossRect.top,
+                wheelCx, glossRect.bottom,
+                intArrayOf(Color.parseColor("#B3FFFFFF"), Color.parseColor("#14FFFFFF")),
+                null,
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawOval(glossRect, glossPaint)
+        canvas.restore()
+
+        // Icono blanco Play / Stop con sutil sombra
+        val iconSize = dpToPx(11f)
+        if (isPlaying) {
+            canvas.drawRect(wheelCx - iconSize, centerY - iconSize, wheelCx + iconSize, centerY + iconSize, wheelIconPaint)
+        } else {
+            val tri = Path().apply {
+                moveTo(wheelCx - iconSize * 0.65f, centerY - iconSize)
+                lineTo(wheelCx + iconSize * 1.1f, centerY)
+                lineTo(wheelCx - iconSize * 0.65f, centerY + iconSize)
+                close()
+            }
+            canvas.drawPath(tri, wheelIconPaint)
+        }
+
+        // 2. Ranura horizontal (~3cm x 1cm) para imagen del Voicebank
+        // 1.5 Botón circular de volver al inicio (|<)
+        val rewRadius = dpToPx(19f)
+        val rewOuter = rewRadius + dpToPx(4f)
+        val rewCx = wheelCx + outerBezelRadius + dpToPx(14f) + rewOuter
+        val rewCy = centerY + dpToPx(12f)
+
+        rewindButtonBounds.set(
+            rewCx - rewOuter - dpToPx(6f),
+            rewCy - rewOuter - dpToPx(6f),
+            rewCx + rewOuter + dpToPx(6f),
+            rewCy + rewOuter + dpToPx(6f)
+        )
+
+        val rewBezelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                rewCx, rewCy - rewOuter,
+                rewCx, rewCy + rewOuter,
+                intArrayOf(Color.parseColor("#C2C6D0"), Color.parseColor("#6E7380"), Color.parseColor("#2E3138")),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawCircle(rewCx, rewCy, rewOuter, rewBezelPaint)
+        canvas.drawCircle(rewCx, rewCy, rewRadius + dpToPx(1.5f), innerWellPaint)
+
+        val rewBodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                rewCx, rewCy - rewRadius * 0.25f,
+                rewRadius * 1.15f,
+                intArrayOf(Color.parseColor("#545B6B"), Color.parseColor("#2B2F38"), Color.parseColor("#181A20")),
+                floatArrayOf(0f, 0.65f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawCircle(rewCx, rewCy, rewRadius, rewBodyPaint)
+
+        // Icono |<
+        val rIcon = dpToPx(6.5f)
+        canvas.drawRect(rewCx - rIcon * 0.85f, rewCy - rIcon, rewCx - rIcon * 0.45f, rewCy + rIcon, wheelIconPaint)
+        val rewTri = Path().apply {
+            moveTo(rewCx + rIcon * 0.85f, rewCy - rIcon)
+            lineTo(rewCx - rIcon * 0.35f, rewCy)
+            lineTo(rewCx + rIcon * 0.85f, rewCy + rIcon)
+            close()
+        }
+        canvas.drawPath(rewTri, wheelIconPaint)
+
+        val slotLeft = rewCx + rewOuter + dpToPx(14f)
+        val slotW = (viewWidth - slotLeft - dpToPx(18f)).coerceAtMost(dpToPx(210f))
+        val slotH = dpToPx(58f)
+        val lcdH = dpToPx(26f)
+        val gapBetween = dpToPx(8f)
+
+        val totalBlockH = slotH + gapBetween + lcdH
+        val slotTop = topY + (heightPx - totalBlockH) / 2f
+        val slotRect = RectF(slotLeft, slotTop, slotLeft + slotW, slotTop + slotH)
+
+        canvas.save()
+        val slotPath = Path().apply { addRoundRect(slotRect, dpToPx(8f), dpToPx(8f), Path.Direction.CW) }
+        canvas.clipPath(slotPath)
+        drawCenterCropBitmap(canvas, voicebankBanner, slotRect)
+        canvas.restore()
+        canvas.drawRoundRect(slotRect, dpToPx(8f), dpToPx(8f), slotFramePaint)
+
+        // 3. Marquesina delimitada debajo de la ranura
+        val lcdTop = slotRect.bottom + gapBetween
+        val lcdRect = RectF(slotLeft, lcdTop, slotLeft + slotW, lcdTop + lcdH)
+        canvas.drawRoundRect(lcdRect, dpToPx(5f), dpToPx(5f), lcdBgPaint)
+        canvas.drawRoundRect(lcdRect, dpToPx(5f), dpToPx(5f), slotFramePaint)
+
+        canvas.save()
+        canvas.clipRect(lcdRect.left + dpToPx(6f), lcdRect.top, lcdRect.right - dpToPx(6f), lcdRect.bottom)
+        val textY = lcdRect.centerY() - (lcdTextPaint.descent() + lcdTextPaint.ascent()) / 2f
+        val singleWidth = lcdTextPaint.measureText(voicebankName)
+        val gapText = dpToPx(36f)
+        val startX = lcdRect.left + dpToPx(8f) + marqueeOffset
+
+        canvas.drawText(voicebankName, startX, textY, lcdTextPaint)
+        canvas.drawText(voicebankName, startX + singleWidth + gapText, textY, lcdTextPaint)
+        canvas.restore()
+    }
+
+    private fun drawCenterCropBitmap(canvas: Canvas, bmp: Bitmap, dst: RectF) {
+        val scale = maxOf(dst.width() / bmp.width, dst.height() / bmp.height)
+        val w = bmp.width * scale
+        val h = bmp.height * scale
+        val left = dst.centerX() - w / 2f
+        val top = dst.centerY() - h / 2f
+        canvas.drawBitmap(bmp, null, RectF(left, top, left + w, top + h), Paint(Paint.FILTER_BITMAP_FLAG))
+    }
+
+    private fun createDefaultVoicebankArt(): Bitmap {
+        val w = 400
+        val h = 130
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val grad = LinearGradient(
+            0f, 0f, w.toFloat(), h.toFloat(),
+            intArrayOf(Color.parseColor("#132A3E"), Color.parseColor("#39C5BB"), Color.parseColor("#FF4B5C")),
+            floatArrayOf(0f, 0.65f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), Paint().apply { shader = grad })
+        return bmp
+    }
+
+    private fun dpToPx(dp: Float): Float =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, resources.displayMetrics)
+
+    private fun spToPx(sp: Float): Float =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, resources.displayMetrics)
+}
+
+----- FILE: app/src/main/java/com/vocadroid/app/SynthEngine.kt -----
+package com.vocadroid.app
+
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.Charset
+import java.text.Normalizer
+import kotlin.math.abs
+import kotlin.math.pow
+import kotlin.math.sin
+
+data class OtoEntry(
+    val wavFile: File,
+    val alias: String,
+    val offsetMs: Double,
+    val consonantMs: Double,
+    val cutoffMs: Double,
+    val preutteranceMs: Double,
+    val hasLeadingVowel: Boolean = false
+)
+
+object SynthEngine {
+    @Volatile private var activePreviewTrack: android.media.AudioTrack? = null
+    private const val REFERENCE_MIDI_NOTE = 60 // C4 (Do central de grabación)
+    private const val MIN_PLAYABLE_MIDI = 55
+    private const val MAX_PLAYABLE_MIDI = 96
+
+    private var voicebankSamples: Map<String, OtoEntry> = emptyMap()
+    private var fallbackSample: OtoEntry? = null
+    private var activeTrack: AudioTrack? = null
+    var onStatusChanged: ((String) -> Unit)? = null
+    @Volatile var lastDebugStatus: String = "Sin voicebank en motor"
+        set(value) {
+            field = value
+            onStatusChanged?.invoke(value)
+        }
+
+    private val hiraToRomaji = mapOf(
+        "あ" to "a", "い" to "i", "う" to "u", "え" to "e", "お" to "o",
+        "か" to "ka", "き" to "ki", "く" to "ku", "け" to "ke", "こ" to "ko",
+        "さ" to "sa", "し" to "shi", "す" to "su", "せ" to "se", "そ" to "so",
+        "た" to "ta", "ち" to "chi", "つ" to "tsu", "て" to "te", "と" to "to",
+        "な" to "na", "に" to "ni", "ぬ" to "nu", "ね" to "ne", "の" to "no",
+        "は" to "ha", "ひ" to "hi", "ふ" to "fu", "へ" to "he", "ほ" to "ho",
+        "ま" to "ma", "み" to "mi", "む" to "mu", "め" to "me", "も" to "mo",
+        "や" to "ya", "ゆ" to "yu", "よ" to "yo",
+        "ら" to "ra", "り" to "ri", "る" to "ru", "れ" to "re", "ろ" to "ro",
+        "わ" to "wa", "を" to "wo", "ん" to "n",
+        "が" to "ga", "ぎ" to "gi", "ぐ" to "gu", "げ" to "ge", "ご" to "go",
+        "ざ" to "za", "じ" to "ji", "ず" to "zu", "ぜ" to "ze", "ぞ" to "zo",
+        "だ" to "da", "ぢ" to "di", "づ" to "du", "で" to "de", "ど" to "do",
+        "ば" to "ba", "び" to "bi", "ぶ" to "bu", "べ" to "be", "ぼ" to "bo",
+        "ぱ" to "pa", "ぴ" to "pi", "ぷ" to "pu", "ぺ" to "pe", "ぽ" to "po",
+        "きゃ" to "kya", "きゅ" to "kyu", "きょ" to "kyo",
+        "しゃ" to "sha", "しゅ" to "shu", "しょ" to "sho",
+        "ちゃ" to "cha", "ちゅ" to "chu", "ちょ" to "cho",
+        "にゃ" to "nya", "にゅ" to "nyu", "にょ" to "nyo",
+        "ひゃ" to "hya", "ひゅ" to "hyu", "ひょ" to "hyo",
+        "みゃ" to "mya", "みゅ" to "myu", "みょ" to "myo",
+        "りゃ" to "rya", "りゅ" to "ryu", "りょ" to "ryo",
+        "ぎゃ" to "gya", "ぎゅ" to "gyu", "ぎょ" to "gyo",
+        "じゃ" to "ja", "じゅ" to "ju", "じょ" to "jo",
+        "びゃ" to "bya", "びゅ" to "byu", "びょ" to "byo",
+        "ぴゃ" to "pya", "ぴゅ" to "pyu", "ぴょ" to "pyo",
+        "ふぁ" to "fa", "ふぃ" to "fi", "ふぇ" to "fe", "ふぉ" to "fo",
+        "てぃ" to "ti", "とぅ" to "tu", "でぃ" to "di", "どぅ" to "du",
+        "うぃ" to "wi", "うぇ" to "we", "うぉ" to "wo"
+    )
+
+    private fun normKey(s: String): String =
+        Normalizer.normalize(s, Normalizer.Form.NFC).trim()
+
+    fun getAvailableRomajiPhonemes(): List<String> {
+        val candidateOrder = listOf(
+            "a", "i", "u", "e", "o", "n",
+            "ka", "ki", "ku", "ke", "ko",
+            "sa", "shi", "su", "se", "so",
+            "ta", "chi", "tsu", "te", "to",
+            "na", "ni", "nu", "ne", "no",
+            "ha", "hi", "fu", "he", "ho",
+            "ma", "mi", "mu", "me", "mo",
+            "ya", "yu", "yo",
+            "ra", "ri", "ru", "re", "ro",
+            "wa", "wo",
+            "ga", "gi", "gu", "ge", "go",
+            "za", "ji", "zu", "ze", "zo",
+            "da", "de", "do",
+            "ba", "bi", "bu", "be", "bo",
+            "pa", "pi", "pu", "pe", "po",
+            "kya", "kyu", "kyo",
+            "sha", "shu", "sho",
+            "cha", "chu", "cho",
+            "nya", "nyu", "nyo",
+            "hya", "hyu", "hyo",
+            "mya", "myu", "myo",
+            "rya", "ryu", "ryo",
+            "gya", "gyu", "gyo",
+            "ja", "ju", "jo",
+            "bya", "byu", "byo",
+            "pya", "pyu", "pyo",
+            "fa", "fi", "fe", "fo",
+            "ti", "tu", "di", "du", "wi", "we"
+        )
+        val detected = candidateOrder.filter { hasPhoneme(it) }
+        return if (detected.isNotEmpty()) detected else candidateOrder.take(46)
+    }
+
+    private fun hasPhoneme(romaji: String): Boolean {
+        val hira = hiraToRomaji.entries.firstOrNull { it.value == romaji }?.key
+        return voicebankSamples.containsKey(romaji) ||
+            voicebankSamples.containsKey("- $romaji") ||
+            (hira != null && (voicebankSamples.containsKey(hira) || voicebankSamples.containsKey("- $hira")))
+    }
+
+    fun setVoicebank(info: VoicebankInfo) {
+        val map = mutableMapOf<String, OtoEntry>()
+        val originalNameToFile = mutableMapOf<String, File>()
+
+        val mapFile = File(info.folder, "sample_map.txt")
+        if (mapFile.exists()) {
+            mapFile.readLines(Charsets.UTF_8).forEach { line ->
+                val parts = line.split("|")
+                if (parts.size >= 2) {
+                    val f = File(info.folder, parts[0].trim())
+                    if (f.exists() && f.length() > 1000) {
+                        val origRel = normKey(parts[1].replace("\\", "/"))
+                        val origBase = normKey(parts.last().replace("\\", "/").substringAfterLast("/"))
+                        originalNameToFile[origRel] = f
+                        if (!originalNameToFile.containsKey(origBase) || origRel.startsWith("wav/")) {
+                            originalNameToFile[origBase] = f
+                        }
+                    }
+                }
+            }
+        }
+
+        info.folder.listFiles()?.filter { it.name.startsWith("oto_") && it.name.endsWith(".ini") }?.forEach { oto ->
+            val bytes = oto.readBytes()
+            val text = try {
+                String(bytes, Charset.forName("Shift_JIS"))
+            } catch (_: Exception) {
+                String(bytes, Charsets.UTF_8)
+            }
+            text.lines().forEach { line ->
+                if ("=" in line && "," in line) {
+                    val rawFileName = normKey(line.substringBefore("="))
+                    val cleanFileName = normKey(rawFileName.replace("\\", "/").substringAfterLast("/"))
+                    val params = line.substringAfter("=").split(",")
+                    if (params.size >= 4) {
+                        val alias = normKey(params[0]).ifEmpty {
+                            cleanFileName.substringBeforeLast(".").removePrefix("_")
+                        }.lowercase()
+                        val offset = params[1].trim().toDoubleOrNull() ?: 0.0
+                        val consonant = params[2].trim().toDoubleOrNull() ?: 120.0
+                        val cutoff = params[3].trim().toDoubleOrNull() ?: 0.0
+                        val preutterance = params.getOrNull(4)?.trim()?.toDoubleOrNull() ?: (consonant * 0.65)
+
+                        val targetWav = originalNameToFile[rawFileName]
+                            ?: originalNameToFile[cleanFileName]
+                            ?: File(info.folder, cleanFileName)
+
+                        if (targetWav.exists() && targetWav.length() > 1000 && !alias.endsWith(" -") && alias != "r") {
+                            val isStandalone = alias.startsWith("- ") || !alias.contains(" ")
+                            val entry = OtoEntry(
+                                wavFile = targetWav,
+                                alias = alias,
+                                offsetMs = offset,
+                                consonantMs = consonant,
+                                cutoffMs = cutoff,
+                                preutteranceMs = preutterance,
+                                hasLeadingVowel = !isStandalone
+                            )
+
+                            if (isStandalone || !map.containsKey(alias)) {
+                                map[alias] = entry
+                            }
+
+                            val rawBaseSyl = alias.substringAfterLast(" ").removePrefix("-").trim()
+                            val baseSyl = rawBaseSyl
+                                .substringBefore("_")
+                                .replace(Regex("[A-Ga-g][#b]?[1-7]$"), "")
+                                .replace(Regex("[↑↓*+]+$"), "")
+                                .trim()
+                            if (baseSyl.isNotEmpty() && baseSyl != "-" && baseSyl != "r") {
+                                fun shouldPut(k: String): Boolean {
+                                    val prev = map[k] ?: return true
+                                    val currIsR = rawFileName.contains("R") || alias.contains("r")
+                                    if (currIsR) return false
+                                    if (isStandalone && prev.hasLeadingVowel) return true
+                                    if (!isStandalone && !prev.hasLeadingVowel) return false
+                                    return false
+                                }
+                                if (shouldPut(baseSyl)) map[baseSyl] = entry
+                                hiraToRomaji[baseSyl]?.let { rom ->
+                                    if (shouldPut(rom)) map[rom] = entry
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        voicebankSamples = map
+        fallbackSample = map["- ra"] ?: map["ra"] ?: map["- a"] ?: map["a"] ?: map.values.firstOrNull()
+        lastDebugStatus = "WAV:${info.wavFiles.size} OTO:${map.size} FON:${getAvailableRomajiPhonemes().size}"
+        try {
+            val diag = StringBuilder()
+            diag.appendLine("\n=== SYNTH LOAD DIAG ===")
+            diag.appendLine("wavFiles=${info.wavFiles.size} | originalNameToFile=${originalNameToFile.size} | map=${map.size}")
+            diag.appendLine("Fonemas detectados (${getAvailableRomajiPhonemes().size}):${getAvailableRomajiPhonemes()}")
+            diag.appendLine("Muestra claves en map: ${map.keys.take(25)}")
+            File("/sdcard/Download/vocadroid_diag.txt").appendText(diag.toString(), Charsets.UTF_8)
+        } catch (_: Exception) {}
+    }
+
+    fun playNoteTone(
+        midiNote: Int,
+        durationSec: Double,
+        lyric: String = "ra",
+        vibratoEnabled: Boolean = false,
+        vibratoDepthCents: Float = 45f,
+        vibratoRateHz: Float = 5.5f,
+        vibratoStartRatio: Float = 0.25f,
+        prevMidiNote: Int = -1,
+        prevLyric: String = "",
+        hasNextConnected: Boolean = false,
+        portamentoMs: Float = 0f,
+        legatoOverlapMs: Float = 0f,
+        isPreview: Boolean = false
+    ) {
+        val normalized = normKey(lyric).lowercase().replaceFirst("^l".toRegex(), "r")
+        val hiraTarget = hiraToRomaji.entries.firstOrNull { it.value == normalized }?.key
+        val prevVowel = normKey(prevLyric).lowercase().lastOrNull { it in "aiueon" }?.toString()
+        val vcvCandidates = if (prevVowel != null && legatoOverlapMs > 0f) {
+            listOfNotNull(voicebankSamples["$prevVowel $normalized"], hiraTarget?.let { voicebankSamples["$prevVowel $it"] })
+        } else emptyList()
+        val candidates = vcvCandidates + listOfNotNull(
+            voicebankSamples["- $normalized"],
+            voicebankSamples[normalized],
+            hiraTarget?.let { voicebankSamples["- $it"] },
+            hiraTarget?.let { voicebankSamples[it] }
+        )
+        val entry = if (vcvCandidates.isNotEmpty()) vcvCandidates.first() else (candidates.firstOrNull { !it.hasLeadingVowel } ?: candidates.firstOrNull())
+        if (entry == null || !entry.wavFile.exists()) {
+            lastDebugStatus = "FALTA '$normalized' (WAVs=${voicebankSamples.values.map { it.wavFile.name }.distinct().size})"
+            return
+        }
+        playStaticPcm(entry, midiNote, durationSec, vibratoEnabled, vibratoDepthCents, vibratoRateHz, vibratoStartRatio, prevMidiNote, hasNextConnected, portamentoMs, legatoOverlapMs, isPreview)
+    }
+
+    private fun playStaticPcm(
+        entry: OtoEntry,
+        midiNote: Int,
+        durationSec: Double,
+        vibratoEnabled: Boolean = false,
+        vibratoDepthCents: Float = 45f,
+        vibratoRateHz: Float = 5.5f,
+        vibratoStartRatio: Float = 0.25f,
+        prevMidiNote: Int = -1,
+        hasNextConnected: Boolean = false,
+        portamentoMs: Float = 0f,
+        legatoOverlapMs: Float = 0f,
+        isPreview: Boolean = false
+    ) {
+        Thread {
+            try {
+                val bytes = entry.wavFile.readBytes()
+                if (bytes.size <= 100) return@Thread
+
+                var channels = 2
+                var baseSampleRate = 44100
+                var dataOffset = 44
+                var dataSize = bytes.size - 44
+
+                var pos = 12
+                while (pos + 8 <= bytes.size) {
+                    val id0 = bytes[pos]; val id1 = bytes[pos + 1]; val id2 = bytes[pos + 2]; val id3 = bytes[pos + 3]
+                    val chunkSz = ByteBuffer.wrap(bytes, pos + 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                    if (id0 == 'f'.code.toByte() && id1 == 'm'.code.toByte() && id2 == 't'.code.toByte() && id3 == ' '.code.toByte()) {
+                        if (pos + 24 <= bytes.size) {
+                            val fmt = ByteBuffer.wrap(bytes, pos + 8, 16).slice().order(ByteOrder.LITTLE_ENDIAN)
+                            channels = fmt.getShort(2).toInt().coerceIn(1, 2)
+                            baseSampleRate = fmt.getInt(4).coerceIn(8000, 96000)
+                        }
+                    } else if (id0 == 'd'.code.toByte() && id1 == 'a'.code.toByte() && id2 == 't'.code.toByte() && id3 == 'a'.code.toByte()) {
+                        dataOffset = pos + 8
+                        dataSize = if (chunkSz > 0) minOf(chunkSz, bytes.size - dataOffset) else (bytes.size - dataOffset)
+                        break
+                    }
+                    if (chunkSz <= 0) break
+                    pos += 8 + chunkSz + (chunkSz and 1)
+                }
+
+                if (dataOffset % 2 != 0) dataOffset += 1
+
+                val blockAlign = 2 * channels
+                val totalFrames = (dataSize / blockAlign).coerceAtLeast(1)
+
+                val pcmFull = ByteBuffer.wrap(bytes, dataOffset, totalFrames * blockAlign).slice()
+                    .order(ByteOrder.LITTLE_ENDIAN)
+
+                fun readMonoFrame(frameIdx: Int): Int {
+                    if (frameIdx < 0 || frameIdx >= totalFrames) return 0
+                    val bIdx = frameIdx * blockAlign
+                    if (bIdx + 1 >= pcmFull.limit()) return 0
+                    val l = pcmFull.getShort(bIdx).toInt()
+                    return if (channels >= 2 && bIdx + 3 < pcmFull.limit()) {
+                        val r = pcmFull.getShort(bIdx + 2).toInt()
+                        (l + r) / 2
+                    } else l
+                }
+
+                val totalWavMs = (totalFrames.toDouble() / baseSampleRate) * 1000.0
+
+                val effectiveOffsetMs = if (entry.hasLeadingVowel) {
+                    entry.offsetMs + (entry.preutteranceMs - 44.0).coerceAtLeast(entry.preutteranceMs * 0.62)
+                } else {
+                    entry.offsetMs + (entry.preutteranceMs * 0.10)
+                }.coerceIn(0.0, (totalWavMs - 80.0).coerceAtLeast(0.0))
+
+                val otoEndMs = when {
+                    entry.cutoffMs > 0.0 -> (totalWavMs - entry.cutoffMs)
+                    entry.cutoffMs < 0.0 -> (entry.offsetMs - entry.cutoffMs)
+                    else -> effectiveOffsetMs + 260.0
+                }.coerceIn((effectiveOffsetMs + 110.0).coerceAtMost(totalWavMs), totalWavMs)
+
+                val startFrame = ((effectiveOffsetMs / 1000.0) * baseSampleRate).toInt()
+                    .coerceIn(0, (totalFrames - 1024).coerceAtLeast(0))
+                val endFrame = ((otoEndMs / 1000.0) * baseSampleRate).toInt()
+                    .coerceIn((startFrame + 1024).coerceAtMost(totalFrames), totalFrames)
+
+                val consonantEndMs = (entry.offsetMs + maxOf(entry.consonantMs, entry.preutteranceMs + 35.0))
+                    .coerceIn(effectiveOffsetMs + 40.0, (otoEndMs - 30.0).coerceAtLeast(effectiveOffsetMs + 40.0))
+                val loopStart = ((consonantEndMs / 1000.0) * baseSampleRate).toInt()
+                    .coerceIn(startFrame, (endFrame - 512).coerceAtLeast(startFrame))
+                val loopLen = (endFrame - loopStart).coerceAtLeast(1)
+
+                val targetFrames = (baseSampleRate * durationSec.coerceIn(0.18, 2.5)).toInt().coerceAtLeast(2048)
+                val clampedMidi = midiNote.coerceIn(MIN_PLAYABLE_MIDI, MAX_PLAYABLE_MIDI)
+
+                val vibStartFrame = (targetFrames * vibratoStartRatio.coerceIn(0f, 0.9f)).toInt()
+                val vibFadeFrames = (baseSampleRate * 0.08).toInt().coerceAtLeast(1)
+
+                // 1. Localizar núcleo vocal activo
+                val minLag = (baseSampleRate / 400.0).toInt().coerceAtLeast(38)
+                val maxLag = (baseSampleRate / 135.0).toInt().coerceAtLeast(minLag + 20)
+                val totalAvail = (endFrame - startFrame).coerceAtLeast(1)
+
+                val consonantSkip = minOf(maxOf((baseSampleRate * 0.055).toInt(), loopStart - startFrame), (totalAvail * 0.45).toInt())
+                val vowelSearchStart = (startFrame + consonantSkip).coerceIn(startFrame, endFrame - 1)
+
+                val blockSize = (baseSampleRate * 0.015).toInt().coerceAtLeast(128)
+                var peakVowelRms = 1.0
+                var loudestVowelStart = vowelSearchStart
+                var scanPos = vowelSearchStart
+                while (scanPos + blockSize <= endFrame) {
+                    var sumSq = 0.0
+                    var k = 0
+                    while (k < blockSize) {
+                        val s = readMonoFrame(scanPos + k).toDouble()
+                        sumSq += s * s
+                        k += 2
+                    }
+                    val rms = kotlin.math.sqrt(sumSq / (blockSize / 2.0))
+                    if (rms > peakVowelRms) {
+                        peakVowelRms = rms
+                        loudestVowelStart = scanPos
+                    }
+                    scanPos += blockSize / 2
+                }
+                var activeEndFrame = endFrame
+                val energyFloor = peakVowelRms * 0.14
+                var tailPos = endFrame - blockSize
+                while (tailPos > vowelSearchStart + blockSize) {
+                    var sumSq = 0.0
+                    var k = 0
+                    while (k < blockSize) {
+                        val s = readMonoFrame(tailPos + k).toDouble()
+                        sumSq += s * s
+                        k += 2
+                    }
+                    val rms = kotlin.math.sqrt(sumSq / (blockSize / 2.0))
+                    if (rms >= energyFloor) {
+                        activeEndFrame = (tailPos + blockSize).coerceAtMost(endFrame)
+                        break
+                    }
+                    tailPos -= blockSize / 2
+                }
+
+                val minSustainFrames = (baseSampleRate * 0.10).toInt()
+                val safeLoopStart = if (activeEndFrame - loopStart < minSustainFrames) {
+                    loudestVowelStart.coerceIn(vowelSearchStart, (activeEndFrame - minSustainFrames).coerceAtLeast(vowelSearchStart))
+                } else {
+                    loopStart.coerceIn(vowelSearchStart, (activeEndFrame - minSustainFrames).coerceAtLeast(vowelSearchStart))
+                }
+
+                // 2. Medir frecuencia fundamental F0
+                val sustainSpan = (activeEndFrame - safeLoopStart).coerceAtLeast(1)
+                val analysisStart = (safeLoopStart + (sustainSpan * 0.22).toInt())
+                    .coerceIn(vowelSearchStart, (activeEndFrame - maxLag * 2 - 4).coerceAtLeast(vowelSearchStart))
+                val corrWin = minOf(maxLag * 2, (activeEndFrame - analysisStart - maxLag - 2).coerceAtLeast(0))
+
+                var detectedPeriodDouble = baseSampleRate / 246.94
+                if (corrWin > 64) {
+                    val corrValues = DoubleArray(maxLag + 1)
+                    var globalBest = -1.0
+                    var globalBestLag = detectedPeriodDouble.toInt()
+                    for (lag in minLag..maxLag) {
+                        var num = 0.0
+                        var den0 = 0.0
+                        var den1 = 0.0
+                        var k = 0
+                        while (k < corrWin) {
+                            val a = readMonoFrame(analysisStart + k).toDouble()
+                            val b = readMonoFrame(analysisStart + k + lag).toDouble()
+                            num += a * b
+                            den0 += a * a
+                            den1 += b * b
+                            k += 2
+                        }
+                        val denom = kotlin.math.sqrt(den0 * den1)
+                        val r = if (denom > 1e-6) num / denom else 0.0
+                        corrValues[lag] = r
+                        if (r > globalBest) {
+                            globalBest = r
+                            globalBestLag = lag
+                        }
+                    }
+                    var chosenLag = globalBestLag
+                    if (globalBest > 0.35) {
+                        val threshold = globalBest * 0.68
+                        for (lag in (minLag + 1) until maxLag) {
+                            val r = corrValues[lag]
+                            if (r >= threshold && r >= corrValues[lag - 1] && r >= corrValues[lag + 1]) {
+                                chosenLag = lag
+                                break
+                            }
+                        }
+                        val halfLag = chosenLag / 2
+                        if (halfLag in (minLag + 1) until maxLag) {
+                            var bestHalf = halfLag
+                            for (off in -3..3) {
+                                val cand = (halfLag + off).coerceIn(minLag, maxLag)
+                                if (corrValues[cand] > corrValues[bestHalf]) bestHalf = cand
+                            }
+                            if (corrValues[bestHalf] >= globalBest * 0.65) chosenLag = bestHalf
+                        }
+                        val cPrev = corrValues[(chosenLag - 1).coerceAtLeast(minLag)]
+                        val cCurr = corrValues[chosenLag]
+                        val cNext = corrValues[(chosenLag + 1).coerceAtMost(maxLag)]
+                        val denomQuad = 2.0 * (2.0 * cCurr - cPrev - cNext)
+                        val delta = if (abs(denomQuad) > 1e-6) ((cNext - cPrev) / denomQuad).coerceIn(-0.5, 0.5) else 0.0
+                        detectedPeriodDouble = (chosenLag + delta).coerceAtLeast(minLag.toDouble())
+                    }
+                }
+                val detectedPeriod = kotlin.math.round(detectedPeriodDouble).toInt().coerceAtLeast(40)
+                val sampleDetectedFreq = baseSampleRate.toDouble() / detectedPeriodDouble
+                val targetFreq = 440.0 * 2.0.pow((clampedMidi - 69) / 12.0)
+                val basePitchRatio = (targetFreq / sampleDetectedFreq).coerceIn(0.25, 6.0)
+
+                fun readSampleLinear(pos: Double): Double {
+                    val clamped = pos.coerceIn(startFrame.toDouble(), (activeEndFrame - 1).toDouble())
+                    val i0 = clamped.toInt()
+                    val i1 = (i0 + 1).coerceAtMost(activeEndFrame - 1)
+                    val frac = clamped - i0
+                    val s0 = readMonoFrame(i0).toDouble()
+                    val s1 = readMonoFrame(i1).toDouble()
+                    return s0 + (s1 - s0) * frac
+                }
+
+                // 3. Ubicar inicio de vocal estable (despues de transicion palatal 'y' en byo/gyo/kyu) y extraer marcas
+                val availableVowelSpan = (activeEndFrame - safeLoopStart).coerceAtLeast(0)
+                val minSteadyNeed = detectedPeriod * 12
+                val desiredGlideSkip = minOf((baseSampleRate * 0.055).toInt(), (availableVowelSpan * 0.35).toInt())
+                val steadyLoopStart = if (availableVowelSpan > minSteadyNeed + desiredGlideSkip) {
+                    safeLoopStart + desiredGlideSkip
+                } else {
+                    safeLoopStart
+                }
+
+                val pitchMarks = ArrayList<Int>()
+                val maxMarkLimit = (activeEndFrame - detectedPeriod - 2).coerceAtLeast(steadyLoopStart + 1)
+                var firstPeak = steadyLoopStart.coerceAtMost(maxMarkLimit)
+                var bestPeakVal = -1e18
+                val peakScanEnd = (steadyLoopStart + detectedPeriod).coerceAtMost(maxMarkLimit)
+                for (idx in steadyLoopStart..peakScanEnd) {
+                    val v = readMonoFrame(idx).toDouble()
+                    if (v > bestPeakVal) { bestPeakVal = v; firstPeak = idx }
+                }
+                pitchMarks.add(firstPeak)
+                val matchRadius = (detectedPeriod * 0.15).toInt().coerceIn(4, 30)
+                while (pitchMarks.size < 16) {
+                    val prevMark = pitchMarks.last()
+                    val expectedNext = prevMark + detectedPeriod
+                    if (expectedNext > maxMarkLimit) break
+                    var bestOffset = 0
+                    var bestScore = -1e18
+                    for (off in -matchRadius..matchRadius) {
+                        val cand = expectedNext + off
+                        if (cand <= prevMark + (detectedPeriod * 0.75).toInt() || cand > maxMarkLimit) continue
+                        var dot = 0.0
+                        var k = 0
+                        while (k < detectedPeriod) {
+                            val a = readMonoFrame((prevMark + k).coerceAtMost(activeEndFrame - 1)).toDouble()
+                            val b = readMonoFrame((cand + k).coerceAtMost(activeEndFrame - 1)).toDouble()
+                            dot += a * b
+                            k += 2
+                        }
+                        if (dot > bestScore) { bestScore = dot; bestOffset = off }
+                    }
+                    val nextMark = (expectedNext + bestOffset).coerceIn(prevMark + 1, maxMarkLimit)
+                    if (nextMark <= prevMark) break
+                    pitchMarks.add(nextMark)
+                }
+
+                // Normalizar ganancia RMS de cada grano para evitar tremolo ciclico en el bucle
+                val markGains = DoubleArray(pitchMarks.size) { 1.0 }
+                if (pitchMarks.size >= 3) {
+                    val markRms = DoubleArray(pitchMarks.size)
+                    for (mIdx in pitchMarks.indices) {
+                        val mPos = pitchMarks[mIdx]
+                        var sq = 0.0
+                        var cnt = 0
+                        var k = 0
+                        while (k < detectedPeriod && mPos + k < activeEndFrame) {
+                            val s = readMonoFrame(mPos + k).toDouble()
+                            sq += s * s
+                            cnt++
+                            k += 2
+                        }
+                        markRms[mIdx] = if (cnt > 0) kotlin.math.sqrt(sq / cnt) else 1.0
+                    }
+                    val sortedRms = markRms.sorted()
+                    val medianRms = sortedRms[sortedRms.size / 2].coerceAtLeast(1.0)
+                    for (mIdx in pitchMarks.indices) {
+                        markGains[mIdx] = (medianRms / markRms[mIdx].coerceAtLeast(1.0)).coerceIn(0.72, 1.38)
+                    }
+                }
+
+                // 4. Saltar vocal previa en VCV ('o zo', 'o byo', 'o cho', 'u gu') buscando valle de consonante
+                var effectiveStart = startFrame
+                val deadSilence = peakVowelRms * 0.03
+                while (effectiveStart + 32 < safeLoopStart) {
+                    if (abs(readMonoFrame(effectiveStart).toDouble()) >= deadSilence) break
+                    effectiveStart += 8
+                }
+                if (entry.hasLeadingVowel && safeLoopStart - effectiveStart > (baseSampleRate * 0.055).toInt()) {
+                    val searchWin = (baseSampleRate * 0.010).toInt().coerceAtLeast(48)
+                    val dipFrom = (safeLoopStart - (baseSampleRate * 0.095).toInt()).coerceAtLeast(effectiveStart)
+                    val dipTo = (safeLoopStart - (baseSampleRate * 0.028).toInt()).coerceAtLeast(dipFrom + 1)
+                    var minDipRms = Double.MAX_VALUE
+                    var bestDipPos = (safeLoopStart - (baseSampleRate * 0.052).toInt()).coerceAtLeast(effectiveStart)
+                    var p = dipFrom
+                    while (p + searchWin <= dipTo) {
+                        var sq = 0.0
+                        var k = 0
+                        while (k < searchWin) {
+                            val s = readMonoFrame(p + k).toDouble()
+                            sq += s * s
+                            k += 2
+                        }
+                        val r = kotlin.math.sqrt(sq / (searchWin / 2.0))
+                        if (r < minDipRms) { minDipRms = r; bestDipPos = p }
+                        p += searchWin / 2
+                    }
+                    effectiveStart = bestDipPos
+                }
+
+                var bestZeroPos = effectiveStart
+                var minZeroAbs = abs(readMonoFrame(effectiveStart).toInt())
+                val zSearchEnd = (effectiveStart + 48).coerceAtMost(safeLoopStart)
+                for (zIdx in effectiveStart until zSearchEnd) {
+                    val a = abs(readMonoFrame(zIdx).toInt())
+                    if (a < minZeroAbs) { minZeroAbs = a; bestZeroPos = zIdx }
+                }
+                effectiveStart = bestZeroPos
+                val maxPreUtterance = (baseSampleRate * 0.085).toInt()
+                if (safeLoopStart - effectiveStart > maxPreUtterance) {
+                    effectiveStart = (safeLoopStart - maxPreUtterance).coerceAtLeast(startFrame)
+                }
+                val consonantFrames = (steadyLoopStart - effectiveStart).coerceIn(0, (targetFrames * 0.48).toInt())
+                val crossfadeFrames = minOf(detectedPeriod * 2, consonantFrames / 2).coerceAtLeast(1)
+                val accum = DoubleArray(targetFrames)
+                val weightAccum = DoubleArray(targetFrames)
+                for (i in 0 until consonantFrames) {
+                    val w = if (i > consonantFrames - crossfadeFrames) (consonantFrames - i).toDouble() / crossfadeFrames else 1.0
+                    accum[i] += readMonoFrame(effectiveStart + i) * w
+                    weightAccum[i] += w
+                }
+                val numMarks = pitchMarks.size
+                val loopSpan = (numMarks - 1).coerceAtLeast(1)
+                val loopXfadeMarks = minOf(2.5, loopSpan * 0.25).coerceAtLeast(1.0)
+                var outPos = (consonantFrames - crossfadeFrames).coerceAtLeast(0).toDouble()
+                var markCursor = 0.0
+                var cycleCount = 0
+
+                while (outPos < targetFrames + detectedPeriod * 2) {
+                    val outCenter = outPos.toInt()
+                    val vibMult = if (vibratoEnabled && outCenter >= vibStartFrame) {
+                        val fade = ((outCenter - vibStartFrame).toDouble() / vibFadeFrames).coerceIn(0.0, 1.0)
+                        val tSec = (outCenter - vibStartFrame).toDouble() / baseSampleRate
+                        2.0.pow((vibratoDepthCents * fade * sin(2.0 * Math.PI * vibratoRateHz * tSec)) / 1200.0)
+                    } else 1.0
+
+                    val organicDrift = 1.0 + 0.0014 * sin(cycleCount * 1.71) + 0.0008 * sin(cycleCount * 2.93)
+                    val portaFrames = ((portamentoMs / 1000.0) * baseSampleRate).toInt()
+                    val portaMult = if (prevMidiNote > 0 && portaFrames > 1 && outCenter < portaFrames) {
+                        val t = (outCenter.toDouble() / portaFrames).coerceIn(0.0, 1.0)
+                        2.0.pow(((prevMidiNote - clampedMidi) * (1.0 - 0.5 * (1.0 - kotlin.math.cos(Math.PI * t)))) / 12.0)
+                    } else 1.0
+                    val pitchStep = basePitchRatio * vibMult * portaMult * organicDrift
+                    val synHop = (detectedPeriodDouble / pitchStep).coerceAtLeast(20.0)
+                    val winHalfDouble = (detectedPeriodDouble * 1.02).coerceIn(36.0, 520.0)
+                    val winHalfInt = kotlin.math.ceil(winHalfDouble).toInt()
+                    val vocalEntryGain = if (outCenter < consonantFrames) {
+                        ((outCenter - (consonantFrames - crossfadeFrames)).toDouble() / crossfadeFrames).coerceIn(0.0, 1.0)
+                    } else 1.0
+
+                    val startOut = (outCenter - winHalfInt).coerceAtLeast(0)
+                    val endOut = (outCenter + winHalfInt).coerceAtMost(targetFrames - 1)
+                    val pingPongSpan = (loopSpan * 2.0).coerceAtLeast(1.0)
+                    val rawCycle = markCursor % pingPongSpan
+                    val posInLoop = if (rawCycle <= loopSpan) rawCycle else (pingPongSpan - rawCycle)
+                    val idxLow = posInLoop.toInt().coerceIn(0, numMarks - 1)
+                    val idxHigh = (idxLow + 1).coerceAtMost(numMarks - 1)
+                    val fracMark = (posInLoop - idxLow).coerceIn(0.0, 1.0)
+                    val gainLow = (1.0 - fracMark) * markGains[idxLow] * vocalEntryGain
+                    val gainHigh = fracMark * markGains[idxHigh] * vocalEntryGain
+                    val markLow = pitchMarks[idxLow].toDouble()
+                    val markHigh = pitchMarks[idxHigh].toDouble()
+
+                    if (numMarks > 1 && idxLow != idxHigh) {
+                        for (outIdx in startOut..endOut) {
+                            val rel = outIdx - outPos
+                            if (abs(rel) >= winHalfDouble) continue
+                            val hw = 0.5 * (1.0 - kotlin.math.cos(2.0 * Math.PI * ((rel / winHalfDouble + 1.0) * 0.5)))
+                            accum[outIdx] += (readSampleLinear(markLow + rel) * gainLow + readSampleLinear(markHigh + rel) * gainHigh) * hw
+                            weightAccum[outIdx] += hw * vocalEntryGain
+                        }
+                    } else {
+                        val centerMark = markLow
+                        val centerGain = markGains[idxLow] * vocalEntryGain
+                        for (outIdx in startOut..endOut) {
+                            val rel = outIdx - outPos
+                            if (abs(rel) >= winHalfDouble) continue
+                            val hw = 0.5 * (1.0 - kotlin.math.cos(2.0 * Math.PI * ((rel / winHalfDouble + 1.0) * 0.5))) * vocalEntryGain
+                            accum[outIdx] += readSampleLinear(centerMark + rel) * centerGain * hw
+                            weightAccum[outIdx] += hw
+                        }
+                    }
+                    outPos += synHop
+                    markCursor += 1.0
+                    cycleCount++
+                }
+
+                // 5. Realce de consonantes suaves (z, g, ch) + calidez anti-metálica (~3.8 kHz)
+                val colaGain = (1.0 / basePitchRatio).coerceIn(0.45, 1.35)
+                val rawFloat = DoubleArray(targetFrames) { i ->
+                    if (i < consonantFrames) {
+                        if (weightAccum[i] > 1e-4) accum[i] / weightAccum[i] else 0.0
+                    } else {
+                        accum[i] * colaGain
+                    }
+                }
+                var attackSq = 0.0; var attackCount = 0; var vowelSq = 0.0; var vowelCount = 0
+                for (i in 0 until targetFrames) {
+                    val v = rawFloat[i]
+                    if (i < consonantFrames) { attackSq += v * v; attackCount++ } else { vowelSq += v * v; vowelCount++ }
+                }
+                val vowelRmsRaw = if (vowelCount > 0) kotlin.math.sqrt(vowelSq / vowelCount).coerceAtLeast(1.0) else 1000.0
+                val attackRmsRaw = if (attackCount > 0) kotlin.math.sqrt(attackSq / attackCount).coerceAtLeast(1.0) else vowelRmsRaw
+                val targetAttackRatio = if (attackRmsRaw < vowelRmsRaw * 0.45) 0.72 else 1.08
+                val maxAttackGain = ((vowelRmsRaw * targetAttackRatio) / attackRmsRaw).coerceIn(0.55, 1.55)
+
+                val normFloat = DoubleArray(targetFrames)
+                val alphaCons = (2.0 * Math.PI * 9800.0 / (baseSampleRate + 2.0 * Math.PI * 9800.0)).coerceIn(0.35, 0.92)
+                val alphaVowel = (2.0 * Math.PI * 3850.0 / (baseSampleRate + 2.0 * Math.PI * 3100.0)).coerceIn(0.15, 0.70)
+                var lp1 = rawFloat[0] * maxAttackGain; var lp2 = lp1; var sumSq = 0.0; var countActive = 0
+                for (i in 0 until targetFrames) {
+                    val attScale = if (i < consonantFrames) maxAttackGain + (1.0 - maxAttackGain) * (i.toDouble() / consonantFrames.coerceAtLeast(1)) else 1.0
+                    val alpha = if (i < consonantFrames) alphaCons else alphaVowel
+                    lp1 += alpha * (rawFloat[i] * attScale - lp1)
+                    lp2 += alpha * (lp1 - lp2)
+                    normFloat[i] = lp2
+                    if (i >= consonantFrames / 2) { sumSq += lp2 * lp2; countActive++ }
+                }
+
+                val rms = if (countActive > 0) kotlin.math.sqrt(sumSq / countActive).coerceAtLeast(1.0) else 1000.0
+                val bodyGain = (6800.0 / rms).coerceIn(1.8, 18.0)
+                val minClickFrames = (baseSampleRate * 0.005).toInt().coerceAtLeast(1)
+                val effectiveOverlapMs = if (prevMidiNote > 0 || hasNextConnected) maxOf(legatoOverlapMs, 28f) else legatoOverlapMs
+                val overlapFrames = ((effectiveOverlapMs / 1000.0) * baseSampleRate).toInt()
+                val fadeIn = if (prevMidiNote > 0 && overlapFrames > 0) overlapFrames.coerceIn(minClickFrames, (targetFrames * 0.35).toInt().coerceAtLeast(minClickFrames)) else (baseSampleRate * 0.006).toInt().coerceAtLeast(minClickFrames)
+                val fadeOut = if (hasNextConnected && overlapFrames > 0) overlapFrames.coerceIn(minClickFrames, (targetFrames * 0.35).toInt().coerceAtLeast(minClickFrames)) else minOf((baseSampleRate * 0.022).toInt(), (targetFrames * 0.14).toInt()).coerceAtLeast(minClickFrames)
+                val outSamples = ShortArray(targetFrames) { idx ->
+                    val env = when {
+                        idx < fadeIn -> kotlin.math.sin((Math.PI * 0.5) * (idx.toDouble() / fadeIn))
+                        idx > targetFrames - fadeOut -> kotlin.math.sin((Math.PI * 0.5) * ((targetFrames - idx).toDouble() / fadeOut))
+                        else -> 1.0
+                    }
+                    val boosted = normFloat[idx] * bodyGain * env
+                    val absVal = abs(boosted)
+                    val clean = if (absVal <= 25000.0) boosted else {
+                        val shaped = 25000.0 + 7500.0 * kotlin.math.tanh((absVal - 25000.0) / 7500.0)
+                        if (boosted >= 0.0) shaped else -shaped
+                    }
+                    clean.toInt().coerceIn(-32767, 32767).toShort()
+                }
+
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(baseSampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(outSamples.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+
+                val written = track.write(outSamples, 0, outSamples.size)
+                if (written <= 0) {
+                    track.release()
+                    return@Thread
+                }
+
+                val prevTrack = activeTrack
+                if (prevTrack != null) {
+                    if (prevMidiNote > 0 && !isPreview) {
+                        Thread {
+                            try { Thread.sleep(95L); prevTrack.stop(); prevTrack.release() } catch (_: Exception) {}
+                        }.start()
+                    } else {
+                        try { prevTrack.stop(); prevTrack.release() } catch (_: Exception) {}
+                    }
+                }
+                activeTrack = track
+
+                if (isPreview) {
+                    try { activePreviewTrack?.stop(); activePreviewTrack?.release() } catch (_: Exception) {}
+                    activePreviewTrack = track
+                }
+                track.play()
+                val semitoneShift = clampedMidi - REFERENCE_MIDI_NOTE
+                val shiftLabel = if (semitoneShift >= 0) "+$semitoneShift" else "$semitoneShift"
+                lastDebugStatus = "VOZ '${entry.alias}' (${shiftLabel}st)"
+            } catch (e: Exception) {
+                lastDebugStatus = "ERR: ${e.message}"
+            }
+        }.start()
+    }
+
+    fun playReferenceTone(midiNote: Int, durationSec: Double) {
+        return
+    }
+}
+
+----- FILE: app/src/main/java/com/vocadroid/app/VoicebankManager.kt -----
+package com.vocadroid.app
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.DocumentsContract
+import net.sf.sevenzipjbinding.ExtractAskMode
+import net.sf.sevenzipjbinding.ExtractOperationResult
+import net.sf.sevenzipjbinding.IArchiveExtractCallback
+import net.sf.sevenzipjbinding.ISequentialOutStream
+import net.sf.sevenzipjbinding.PropID
+import net.sf.sevenzipjbinding.SevenZip
+import net.sf.sevenzipjbinding.impl.RandomAccessFileInStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.charset.Charset
+
+data class VoicebankInfo(
+    val name: String,
+    val banner: Bitmap?,
+    val folder: File,
+    val wavFiles: List<File>
+)
+
+object VoicebankManager {
+    private const val PREFS_NAME = "vocadroid_vb_prefs"
+    private const val KEY_ACTIVE_FOLDER = "active_vb_folder"
+    private val PITCH_FOLDER_REGEX = Regex("^[A-Ga-g][#b♯♭]?[1-7]([_-].*)?$")
+
+    fun decodeSmartText(bytes: ByteArray): String {
+        val utf8 = String(bytes, Charsets.UTF_8)
+        if (!utf8.contains('\uFFFD')) return utf8
+        return try {
+            String(bytes, Charset.forName("Shift_JIS"))
+        } catch (_: Exception) {
+            utf8
+        }
+    }
+
+    private fun getRootDir(context: Context): File {
+        val root = File(context.filesDir, "voicebanks")
+        if (!root.exists()) root.mkdirs()
+        val legacy = File(context.filesDir, "active_voicebank")
+        if (legacy.exists() && legacy.isDirectory) {
+            val migrated = File(root, "vb_migrated")
+            if (!migrated.exists()) {
+                legacy.renameTo(migrated)
+                setActiveFolderName(context, migrated.name)
+            } else {
+                legacy.deleteRecursively()
+            }
+        }
+        return root
+    }
+
+    private fun setActiveFolderName(context: Context, folderName: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_ACTIVE_FOLDER, folderName).apply()
+    }
+
+    private fun getActiveFolderName(context: Context): String? {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ACTIVE_FOLDER, null)
+    }
+
+    private fun fixMojibake(raw: String): String {
+        if (raw.any { it.code > 0x3000 }) return raw
+        val sjis = Charset.forName("Shift_JIS")
+        val cp437 = Charset.forName("CP437")
+        val iso8859 = Charset.forName("ISO-8859-1")
+        return try {
+            val fromLatin1 = String(raw.toByteArray(iso8859), sjis)
+            if (fromLatin1.any { it.code in 0x3040..0x30FF || it.code in 0x4E00..0x9FFF }) {
+                fromLatin1
+            } else {
+                String(raw.toByteArray(cp437), sjis)
+            }
+        } catch (_: Exception) {
+            raw
+        }
+    }
+
+    private fun parseCharacterName(charFile: File?): String {
+        if (charFile == null || !charFile.exists()) return ""
+        val text = decodeSmartText(charFile.readBytes())
+        for (line in text.lines()) {
+            val clean = line.trim()
+            if (clean.startsWith("name=", ignoreCase = true)) {
+                return clean.substringAfter("=").trim()
+            }
+        }
+        return ""
+    }
+
+    private fun organizeStagingIntoVoicebanks(
+        context: Context,
+        stagingDir: File,
+        fallbackRootName: String
+    ): Pair<VoicebankInfo?, String> {
+        val rootDir = getRootDir(context)
+        val allWavs = stagingDir.walkTopDown()
+            .filter { it.isFile && it.extension.equals("wav", ignoreCase = true) && it.length() > 1000 }
+            .toList()
+
+        if (allWavs.isEmpty()) return Pair(null, "No se encontraron archivos WAV válidos")
+
+        var effectiveRoot = stagingDir
+        while (true) {
+            val children = effectiveRoot.listFiles() ?: break
+            val hasDirectFiles = children.any { it.isFile }
+            val subDirs = children.filter { it.isDirectory && !it.name.startsWith("__") }
+            if (!hasDirectFiles && subDirs.size == 1) {
+                effectiveRoot = subDirs[0]
+            } else {
+                break
+            }
+        }
+
+        val rootCharFile = effectiveRoot.listFiles()?.firstOrNull { it.isFile && it.name.equals("character.txt", true) }
+            ?: stagingDir.walkTopDown().firstOrNull { it.isFile && it.name.equals("character.txt", true) }
+        val baseCharName = parseCharacterName(rootCharFile).ifBlank {
+            effectiveRoot.name.takeIf { it != stagingDir.name && it.isNotBlank() } ?: fallbackRootName.ifBlank { "VOICEBANK" }
+        }
+
+        val rootBannerFile = effectiveRoot.listFiles()
+            ?.filter { it.isFile && it.extension.lowercase() in listOf("bmp", "png", "jpg", "jpeg", "webp") }
+            ?.minByOrNull { it.name }
+            ?: stagingDir.walkTopDown()
+                .filter { it.isFile && it.extension.lowercase() in listOf("bmp", "png", "jpg", "jpeg", "webp") }
+                .minByOrNull { it.name }
+
+        // Agrupar por expresión; si las subcarpetas son notas musicales (A3, C4, G4), unificarlas en un solo banco
+        val groupedByBank = linkedMapOf<File, MutableList<File>>()
+        for (wav in allWavs) {
+            val parent = wav.parentFile ?: effectiveRoot
+            val bankKey = if (parent != effectiveRoot && PITCH_FOLDER_REGEX.matches(parent.name.trim())) {
+                parent.parentFile ?: effectiveRoot
+            } else {
+                parent
+            }
+            groupedByBank.getOrPut(bankKey) { mutableListOf() }.add(wav)
+        }
+
+        val createdInfos = mutableListOf<VoicebankInfo>()
+        val stamp = System.currentTimeMillis()
+
+        groupedByBank.entries.sortedBy { it.key.name.lowercase() }.forEachIndexed { idx, (bankSrcDir, bankWavs) ->
+            if (bankWavs.isEmpty()) return@forEachIndexed
+            val targetDir = File(rootDir, "vb_${stamp}_$idx")
+            targetDir.mkdirs()
+
+            val subLabel = if (bankSrcDir != effectiveRoot && bankSrcDir != stagingDir) bankSrcDir.name.trim() else ""
+            val localCharName = parseCharacterName(
+                bankSrcDir.listFiles()?.firstOrNull { it.isFile && it.name.equals("character.txt", true) }
+            )
+
+            val finalDisplayName = when {
+                localCharName.isNotBlank() && subLabel.isNotBlank() && !localCharName.equals(subLabel, true) ->
+                    "$localCharName · $subLabel"
+                localCharName.isNotBlank() -> localCharName
+                subLabel.isNotBlank() && !baseCharName.equals(subLabel, true) -> "$baseCharName · $subLabel"
+                else -> baseCharName
+            }
+            File(targetDir, "character.txt").writeText("name=$finalDisplayName\n", Charsets.UTF_8)
+
+            val localBanner = bankSrcDir.listFiles()
+                ?.firstOrNull { it.isFile && it.extension.lowercase() in listOf("bmp", "png", "jpg", "jpeg", "webp") }
+                ?: rootBannerFile
+            if (localBanner != null && localBanner.exists()) {
+                val ext = localBanner.extension.ifBlank { "png" }
+                localBanner.copyTo(File(targetDir, "banner_0.$ext"), overwrite = true)
+            }
+
+            var otoIdx = 0
+            val localOtos = bankSrcDir.walkTopDown()
+                .filter { it.isFile && it.name.lowercase().startsWith("oto") && it.name.lowercase().endsWith(".ini") }
+                .toList()
+            val parentOtos = if (localOtos.isEmpty()) {
+                effectiveRoot.listFiles()
+                    ?.filter { it.isFile && it.name.lowercase().startsWith("oto") && it.name.lowercase().endsWith(".ini") }
+                    ?: emptyList()
+            } else emptyList()
+
+            (localOtos + parentOtos).forEach { otoFile ->
+                otoFile.copyTo(File(targetDir, "oto_${otoIdx++}.ini"), overwrite = true)
+            }
+
+            val indexLines = mutableListOf<String>()
+            bankWavs.sortedBy { it.name }.forEachIndexed { wIdx, wav ->
+                val destWav = File(targetDir, "sample_$wIdx.wav")
+                wav.copyTo(destWav, overwrite = true)
+                val relFromRoot = wav.relativeTo(effectiveRoot).path.replace("\\", "/")
+                indexLines.add("${destWav.name}|$relFromRoot|${wav.name}")
+            }
+            File(targetDir, "sample_map.txt").writeText(indexLines.joinToString("\n"), Charsets.UTF_8)
+
+            loadVoicebankFromDir(targetDir)?.let { createdInfos.add(it) }
+        }
+
+        if (createdInfos.isEmpty()) return Pair(null, "No se pudo construir ningún bloque de voz")
+
+        val preferred = createdInfos.firstOrNull {
+            val n = it.name.lowercase()
+            n.endsWith("· wav") || n.endsWith("· normal") || n.endsWith("· core")
+        } ?: createdInfos.first()
+
+        setActiveFolderName(context, preferred.folder.name)
+        val summary = if (createdInfos.size > 1) {
+            "${createdInfos.size} bloques creados (${createdInfos.sumOf { it.wavFiles.size }} WAV)"
+        } else {
+            "OK (${preferred.wavFiles.size} WAV)"
+        }
+        return Pair(preferred, summary)
+    }
+
+    fun importFolderTree(context: Context, treeUri: Uri): Pair<VoicebankInfo?, String> {
+        val stagingDir = File(context.cacheDir, "staging_folder_${System.currentTimeMillis()}")
+        stagingDir.mkdirs()
+        try {
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val fallbackName = rootDocId.substringAfterLast("/").substringAfterLast(":").trim()
+
+            fun walkDocumentTree(parentDocId: String, localDir: File) {
+                localDir.mkdirs()
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+                val projection = arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                )
+                context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    while (cursor.moveToNext()) {
+                        val docId = cursor.getString(idCol)
+                        val name = cursor.getString(nameCol) ?: continue
+                        val mime = cursor.getString(mimeCol) ?: ""
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            walkDocumentTree(docId, File(localDir, name))
+                        } else {
+                            val lower = name.lowercase()
+                            val isRelevant = lower.endsWith(".wav") ||
+                                (lower.startsWith("oto") && lower.endsWith(".ini")) ||
+                                lower == "character.txt" ||
+                                lower.endsWith(".bmp") || lower.endsWith(".png") ||
+                                lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp")
+                            if (isRelevant) {
+                                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                                context.contentResolver.openInputStream(docUri)?.use { input ->
+                                    FileOutputStream(File(localDir, name)).use { output -> input.copyTo(output) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            walkDocumentTree(rootDocId, File(stagingDir, fallbackName.ifBlank { "Voicebank" }))
+            return organizeStagingIntoVoicebanks(context, stagingDir, fallbackName)
+        } catch (e: Exception) {
+            return Pair(null, "Error leyendo carpeta: ${e.message ?: "fallo"}")
+        } finally {
+            stagingDir.deleteRecursively()
+        }
+    }
+
+    fun importArchive(context: Context, archiveUri: Uri): Pair<VoicebankInfo?, String> {
+        val stagingDir = File(context.cacheDir, "staging_arch_${System.currentTimeMillis()}")
+        stagingDir.mkdirs()
+        val tempFile = File(context.cacheDir, "temp_voicebank_import")
+        try {
+            context.contentResolver.openInputStream(archiveUri)?.use { input ->
+                FileOutputStream(tempFile).use { output -> input.copyTo(output) }
+            } ?: return Pair(null, "No se pudo abrir el archivo")
+
+            val sjis = Charset.forName("Shift_JIS")
+            val header = ByteArray(4)
+            val isZip = tempFile.inputStream().use { it.read(header) == 4 } &&
+                header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() &&
+                header[2] == 0x03.toByte() && header[3] == 0x04.toByte()
+
+            fun resolveSafeDest(rawPath: String): File {
+                val fixed = fixMojibake(rawPath).replace("\\", "/").trimStart('/')
+                val dest = File(stagingDir, fixed)
+                dest.parentFile?.mkdirs()
+                return dest
+            }
+
+            if (isZip) {
+                java.util.zip.ZipInputStream(tempFile.inputStream().buffered(), sjis).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory) {
+                            FileOutputStream(resolveSafeDest(entry.name)).use { output -> zis.copyTo(output) }
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+            } else {
+                RandomAccessFile(tempFile, "r").use { raf ->
+                    SevenZip.openInArchive(null, RandomAccessFileInStream(raf)).use { inArchive ->
+                        val count = inArchive.numberOfItems
+                        val indices = (0 until count).toList().toIntArray()
+                        inArchive.extract(indices, false, object : IArchiveExtractCallback {
+                            private var currentOutStream: FileOutputStream? = null
+
+                            override fun getStream(index: Int, extractAskMode: ExtractAskMode): ISequentialOutStream? {
+                                currentOutStream?.close()
+                                currentOutStream = null
+                                if (extractAskMode != ExtractAskMode.EXTRACT) return null
+                                val isFolder = (inArchive.getProperty(index, PropID.IS_FOLDER) as? Boolean) ?: false
+                                if (isFolder) return null
+                                val rawPath = (inArchive.getProperty(index, PropID.PATH) as? String) ?: "item_$index"
+                                val fos = FileOutputStream(resolveSafeDest(rawPath))
+                                currentOutStream = fos
+                                return ISequentialOutStream { data ->
+                                    fos.write(data)
+                                    data.size
+                                }
+                            }
+
+                            override fun prepareOperation(extractAskMode: ExtractAskMode) {}
+                            override fun setOperationResult(extractOperationResult: ExtractOperationResult) {
+                                currentOutStream?.close()
+                                currentOutStream = null
+                            }
+                            override fun setTotal(total: Long) {}
+                            override fun setCompleted(complete: Long) {}
+                        })
+                    }
+                }
+            }
+
+            return organizeStagingIntoVoicebanks(context, stagingDir, "VOICEBANK")
+        } catch (e: Exception) {
+            return Pair(null, "Error: ${e.message ?: "fallo al extraer"}")
+        } finally {
+            tempFile.delete()
+            stagingDir.deleteRecursively()
+        }
+    }
+
+    fun loadVoicebankFromDir(targetDir: File): VoicebankInfo? {
+        if (!targetDir.exists() || !targetDir.isDirectory) return null
+        val vbName = parseCharacterName(File(targetDir, "character.txt")).ifBlank { targetDir.name.uppercase() }
+        val wavs = targetDir.listFiles()
+            ?.filter { it.isFile && it.extension.equals("wav", true) && it.length() > 1000 }
+            ?.sortedBy { it.name } ?: emptyList()
+        val img = targetDir.listFiles()
+            ?.filter { it.isFile && it.extension.lowercase() in listOf("bmp", "png", "jpg", "jpeg", "webp") }
+            ?.minByOrNull { it.name }
+        val bmp = img?.let { BitmapFactory.decodeFile(it.absolutePath) }
+        return VoicebankInfo("VOICEBANK // ${vbName.uppercase()}", bmp, targetDir, wavs)
+    }
+
+    fun listSavedVoicebanks(context: Context): List<VoicebankInfo> =
+        (getRootDir(context).listFiles()?.filter { it.isDirectory }?.sortedBy { it.name } ?: emptyList())
+            .mapNotNull { loadVoicebankFromDir(it)?.takeIf { vb -> vb.wavFiles.isNotEmpty() } }
+
+    fun switchVoicebank(context: Context, folder: File): VoicebankInfo? {
+        val info = loadVoicebankFromDir(folder) ?: return null
+        setActiveFolderName(context, folder.name)
+        return info
+    }
+
+    fun loadCurrentVoicebank(context: Context): VoicebankInfo? {
+        val activeName = getActiveFolderName(context)
+        if (activeName != null) loadVoicebankFromDir(File(getRootDir(context), activeName))?.let { return it }
+        val first = listSavedVoicebanks(context).firstOrNull()
+        if (first != null) setActiveFolderName(context, first.folder.name)
+        return first
+    }
+}
+

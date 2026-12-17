@@ -1,0 +1,300 @@
+                    for (mIdx in pitchMarks.indices) {
+                        markGains[mIdx] = (medianRms / markRms[mIdx].coerceAtLeast(1.0)).coerceIn(0.72, 1.38)
+                    }
+                }
+
+                // 4. Saltar vocal previa en VCV ('o zo', 'o byo', 'o cho', 'u gu') buscando valle de consonante
+                var effectiveStart = startFrame
+                val deadSilence = peakVowelRms * 0.03
+                while (effectiveStart + 32 < safeLoopStart) {
+                    if (abs(readMonoFrame(effectiveStart).toDouble()) >= deadSilence) break
+                    effectiveStart += 8
+                }
+                if (entry.hasLeadingVowel && safeLoopStart - effectiveStart > (baseSampleRate * 0.055).toInt()) {
+                    val searchWin = (baseSampleRate * 0.010).toInt().coerceAtLeast(48)
+                    val dipFrom = (safeLoopStart - (baseSampleRate * 0.095).toInt()).coerceAtLeast(effectiveStart)
+                    val dipTo = (safeLoopStart - (baseSampleRate * 0.028).toInt()).coerceAtLeast(dipFrom + 1)
+                    var minDipRms = Double.MAX_VALUE
+                    var bestDipPos = (safeLoopStart - (baseSampleRate * 0.052).toInt()).coerceAtLeast(effectiveStart)
+                    var p = dipFrom
+                    while (p + searchWin <= dipTo) {
+                        var sq = 0.0
+                        var k = 0
+                        while (k < searchWin) {
+                            val s = readMonoFrame(p + k).toDouble()
+                            sq += s * s
+                            k += 2
+                        }
+                        val r = kotlin.math.sqrt(sq / (searchWin / 2.0))
+                        if (r < minDipRms) { minDipRms = r; bestDipPos = p }
+                        p += searchWin / 2
+                    }
+                    effectiveStart = bestDipPos
+                }
+
+                var bestZeroPos = effectiveStart
+                var minZeroAbs = abs(readMonoFrame(effectiveStart).toInt())
+                val zSearchEnd = (effectiveStart + 48).coerceAtMost(safeLoopStart)
+                for (zIdx in effectiveStart until zSearchEnd) {
+                    val a = abs(readMonoFrame(zIdx).toInt())
+                    if (a < minZeroAbs) { minZeroAbs = a; bestZeroPos = zIdx }
+                }
+                effectiveStart = bestZeroPos
+                val maxPreUtterance = (baseSampleRate * 0.085).toInt()
+                if (safeLoopStart - effectiveStart > maxPreUtterance) {
+                    effectiveStart = (safeLoopStart - maxPreUtterance).coerceAtLeast(startFrame)
+                }
+                val consonantFrames = (steadyLoopStart - effectiveStart).coerceIn(0, (targetFrames * 0.48).toInt())
+                val crossfadeFrames = minOf(detectedPeriod * 2, consonantFrames / 2).coerceAtLeast(1)
+                val accum = DoubleArray(targetFrames)
+                val weightAccum = DoubleArray(targetFrames)
+                for (i in 0 until consonantFrames) {
+                    val w = if (i > consonantFrames - crossfadeFrames) (consonantFrames - i).toDouble() / crossfadeFrames else 1.0
+                    accum[i] += readMonoFrame(effectiveStart + i) * w
+                    weightAccum[i] += w
+                }
+                val numMarks = pitchMarks.size
+                val loopSpan = (numMarks - 1).coerceAtLeast(1)
+                val loopXfadeMarks = minOf(2.5, loopSpan * 0.25).coerceAtLeast(1.0)
+                var outPos = (consonantFrames - crossfadeFrames).coerceAtLeast(0).toDouble()
+                var markCursor = 0.0
+                var cycleCount = 0
+
+                while (outPos < targetFrames + detectedPeriod * 2) {
+                    val outCenter = outPos.toInt()
+                    val vibMult = if (vibratoEnabled && outCenter >= vibStartFrame) {
+                        val fade = ((outCenter - vibStartFrame).toDouble() / vibFadeFrames).coerceIn(0.0, 1.0)
+                        val tSec = (outCenter - vibStartFrame).toDouble() / baseSampleRate
+                        2.0.pow((vibratoDepthCents * fade * sin(2.0 * Math.PI * vibratoRateHz * tSec)) / 1200.0)
+                    } else 1.0
+
+                    val organicDrift = 1.0 + 0.0014 * sin(cycleCount * 1.71) + 0.0008 * sin(cycleCount * 2.93)
+                    val portaFrames = ((portamentoMs / 1000.0) * baseSampleRate).toInt()
+                    val portaMult = if (prevMidiNote > 0 && portaFrames > 1 && outCenter < portaFrames) {
+                        val t = (outCenter.toDouble() / portaFrames).coerceIn(0.0, 1.0)
+                        2.0.pow(((prevMidiNote - clampedMidi) * (1.0 - 0.5 * (1.0 - kotlin.math.cos(Math.PI * t)))) / 12.0)
+                    } else 1.0
+                    val pitchStep = basePitchRatio * vibMult * portaMult * organicDrift
+                    val synHop = (detectedPeriodDouble / pitchStep).coerceAtLeast(20.0)
+                    val winHalfDouble = (detectedPeriodDouble * 1.02).coerceIn(36.0, 520.0)
+                    val winHalfInt = kotlin.math.ceil(winHalfDouble).toInt()
+                    val vocalEntryGain = if (outCenter < consonantFrames) {
+                        ((outCenter - (consonantFrames - crossfadeFrames)).toDouble() / crossfadeFrames).coerceIn(0.0, 1.0)
+                    } else 1.0
+
+                    val startOut = (outCenter - winHalfInt).coerceAtLeast(0)
+                    val endOut = (outCenter + winHalfInt).coerceAtMost(targetFrames - 1)
+                    val pingPongSpan = (loopSpan * 2.0).coerceAtLeast(1.0)
+                    val rawCycle = markCursor % pingPongSpan
+                    val posInLoop = if (rawCycle <= loopSpan) rawCycle else (pingPongSpan - rawCycle)
+                    val idxLow = posInLoop.toInt().coerceIn(0, numMarks - 1)
+                    val idxHigh = (idxLow + 1).coerceAtMost(numMarks - 1)
+                    val fracMark = (posInLoop - idxLow).coerceIn(0.0, 1.0)
+                    val gainLow = (1.0 - fracMark) * markGains[idxLow] * vocalEntryGain
+                    val gainHigh = fracMark * markGains[idxHigh] * vocalEntryGain
+                    val markLow = pitchMarks[idxLow].toDouble()
+                    val markHigh = pitchMarks[idxHigh].toDouble()
+
+                    if (numMarks > 1 && idxLow != idxHigh) {
+                        for (outIdx in startOut..endOut) {
+                            val rel = outIdx - outPos
+                            if (abs(rel) >= winHalfDouble) continue
+                            val hw = 0.5 * (1.0 - kotlin.math.cos(2.0 * Math.PI * ((rel / winHalfDouble + 1.0) * 0.5)))
+                            accum[outIdx] += (readSampleLinear(markLow + rel) * gainLow + readSampleLinear(markHigh + rel) * gainHigh) * hw
+                            weightAccum[outIdx] += hw * vocalEntryGain
+                        }
+                    } else {
+                        val centerMark = markLow
+                        val centerGain = markGains[idxLow] * vocalEntryGain
+                        for (outIdx in startOut..endOut) {
+                            val rel = outIdx - outPos
+                            if (abs(rel) >= winHalfDouble) continue
+                            val hw = 0.5 * (1.0 - kotlin.math.cos(2.0 * Math.PI * ((rel / winHalfDouble + 1.0) * 0.5))) * vocalEntryGain
+                            accum[outIdx] += readSampleLinear(centerMark + rel) * centerGain * hw
+                            weightAccum[outIdx] += hw
+                        }
+                    }
+                    outPos += synHop
+                    markCursor += 1.0
+                    cycleCount++
+                }
+
+                // 5. Realce de consonantes suaves (z, g, ch) + calidez anti-metálica (~3.8 kHz)
+                val colaGain = (1.0 / basePitchRatio).coerceIn(0.45, 1.35)
+                val rawFloat = DoubleArray(targetFrames) { i ->
+                    if (i < consonantFrames) {
+                        if (weightAccum[i] > 1e-4) accum[i] / weightAccum[i] else 0.0
+                    } else {
+                        accum[i] * colaGain
+                    }
+                }
+                var attackSq = 0.0; var attackCount = 0; var vowelSq = 0.0; var vowelCount = 0
+                for (i in 0 until targetFrames) {
+                    val v = rawFloat[i]
+                    if (i < consonantFrames) { attackSq += v * v; attackCount++ } else { vowelSq += v * v; vowelCount++ }
+                }
+                val vowelRmsRaw = if (vowelCount > 0) kotlin.math.sqrt(vowelSq / vowelCount).coerceAtLeast(1.0) else 1000.0
+                val attackRmsRaw = if (attackCount > 0) kotlin.math.sqrt(attackSq / attackCount).coerceAtLeast(1.0) else vowelRmsRaw
+                val targetAttackRatio = if (attackRmsRaw < vowelRmsRaw * 0.45) 0.72 else 1.08
+                val maxAttackGain = ((vowelRmsRaw * targetAttackRatio) / attackRmsRaw).coerceIn(0.55, 1.55)
+
+                val normFloat = DoubleArray(targetFrames)
+                val alphaCons = (2.0 * Math.PI * 9800.0 / (baseSampleRate + 2.0 * Math.PI * 9800.0)).coerceIn(0.35, 0.92)
+                val alphaVowel = (2.0 * Math.PI * 3850.0 / (baseSampleRate + 2.0 * Math.PI * 3100.0)).coerceIn(0.15, 0.70)
+                var lp1 = rawFloat[0] * maxAttackGain; var lp2 = lp1; var sumSq = 0.0; var countActive = 0
+                for (i in 0 until targetFrames) {
+                    val attScale = if (i < consonantFrames) maxAttackGain + (1.0 - maxAttackGain) * (i.toDouble() / consonantFrames.coerceAtLeast(1)) else 1.0
+                    val alpha = if (i < consonantFrames) alphaCons else alphaVowel
+                    lp1 += alpha * (rawFloat[i] * attScale - lp1)
+                    lp2 += alpha * (lp1 - lp2)
+                    normFloat[i] = lp2
+                    if (i >= consonantFrames / 2) { sumSq += lp2 * lp2; countActive++ }
+                }
+
+                val rms = if (countActive > 0) kotlin.math.sqrt(sumSq / countActive).coerceAtLeast(1.0) else 1000.0
+                val bodyGain = (6800.0 / rms).coerceIn(1.8, 18.0)
+                val minClickFrames = (baseSampleRate * 0.005).toInt().coerceAtLeast(1)
+                val effectiveOverlapMs = if (prevMidiNote > 0 || hasNextConnected) maxOf(legatoOverlapMs, 28f) else legatoOverlapMs
+                val overlapFrames = ((effectiveOverlapMs / 1000.0) * baseSampleRate).toInt()
+                val fadeIn = if (prevMidiNote > 0 && overlapFrames > 0) overlapFrames.coerceIn(minClickFrames, (targetFrames * 0.35).toInt().coerceAtLeast(minClickFrames)) else (baseSampleRate * 0.006).toInt().coerceAtLeast(minClickFrames)
+                val fadeOut = if (hasNextConnected && overlapFrames > 0) overlapFrames.coerceIn(minClickFrames, (targetFrames * 0.35).toInt().coerceAtLeast(minClickFrames)) else minOf((baseSampleRate * 0.022).toInt(), (targetFrames * 0.14).toInt()).coerceAtLeast(minClickFrames)
+                val outSamples = ShortArray(targetFrames) { idx ->
+                    val env = when {
+                        idx < fadeIn -> kotlin.math.sin((Math.PI * 0.5) * (idx.toDouble() / fadeIn))
+                        idx > targetFrames - fadeOut -> kotlin.math.sin((Math.PI * 0.5) * ((targetFrames - idx).toDouble() / fadeOut))
+                        else -> 1.0
+                    }
+                    val boosted = normFloat[idx] * bodyGain * env
+                    val absVal = abs(boosted)
+                    val clean = if (absVal <= 25000.0) boosted else {
+                        val shaped = 25000.0 + 7500.0 * kotlin.math.tanh((absVal - 25000.0) / 7500.0)
+                        if (boosted >= 0.0) shaped else -shaped
+                    }
+                    clean.toInt().coerceIn(-32767, 32767).toShort()
+                }
+
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(baseSampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(outSamples.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+
+                val written = track.write(outSamples, 0, outSamples.size)
+                if (written <= 0) {
+                    track.release()
+                    return@Thread
+                }
+
+                val prevTrack = activeTrack
+                if (prevTrack != null) {
+                    if (prevMidiNote > 0 && !isPreview) {
+                        Thread {
+                            try { Thread.sleep(95L); prevTrack.stop(); prevTrack.release() } catch (_: Exception) {}
+                        }.start()
+                    } else {
+                        try { prevTrack.stop(); prevTrack.release() } catch (_: Exception) {}
+                    }
+                }
+                activeTrack = track
+
+                if (isPreview) {
+                    try { activePreviewTrack?.stop(); activePreviewTrack?.release() } catch (_: Exception) {}
+                    activePreviewTrack = track
+                }
+                track.play()
+                val semitoneShift = clampedMidi - REFERENCE_MIDI_NOTE
+                val shiftLabel = if (semitoneShift >= 0) "+$semitoneShift" else "$semitoneShift"
+                lastDebugStatus = "VOZ '${entry.alias}' (${shiftLabel}st)"
+            } catch (e: Exception) {
+                lastDebugStatus = "ERR: ${e.message}"
+            }
+        }.start()
+    }
+
+    fun playReferenceTone(midiNote: Int, durationSec: Double) {
+        return
+    }
+}
+
+----- FILE: app/src/main/java/com/vocadroid/app/VoicebankManager.kt -----
+package com.vocadroid.app
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.DocumentsContract
+import net.sf.sevenzipjbinding.ExtractAskMode
+import net.sf.sevenzipjbinding.ExtractOperationResult
+import net.sf.sevenzipjbinding.IArchiveExtractCallback
+import net.sf.sevenzipjbinding.ISequentialOutStream
+import net.sf.sevenzipjbinding.PropID
+import net.sf.sevenzipjbinding.SevenZip
+import net.sf.sevenzipjbinding.impl.RandomAccessFileInStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.charset.Charset
+
+data class VoicebankInfo(
+    val name: String,
+    val banner: Bitmap?,
+    val folder: File,
+    val wavFiles: List<File>
+)
+
+object VoicebankManager {
+    private const val PREFS_NAME = "vocadroid_vb_prefs"
+    private const val KEY_ACTIVE_FOLDER = "active_vb_folder"
+    private val PITCH_FOLDER_REGEX = Regex("^[A-Ga-g][#b♯♭]?[1-7]([_-].*)?$")
+
+    fun decodeSmartText(bytes: ByteArray): String {
+        val utf8 = String(bytes, Charsets.UTF_8)
+        if (!utf8.contains('\uFFFD')) return utf8
+        return try {
+            String(bytes, Charset.forName("Shift_JIS"))
+        } catch (_: Exception) {
+            utf8
+        }
+    }
+
+    private fun getRootDir(context: Context): File {
+        val root = File(context.filesDir, "voicebanks")
+        if (!root.exists()) root.mkdirs()
+        val legacy = File(context.filesDir, "active_voicebank")
+        if (legacy.exists() && legacy.isDirectory) {
+            val migrated = File(root, "vb_migrated")
+            if (!migrated.exists()) {
+                legacy.renameTo(migrated)
+                setActiveFolderName(context, migrated.name)
+            } else {
+                legacy.deleteRecursively()
+            }
+        }
+        return root
+    }
+
+    private fun setActiveFolderName(context: Context, folderName: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_ACTIVE_FOLDER, folderName).apply()
+    }
+
+    private fun getActiveFolderName(context: Context): String? {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ACTIVE_FOLDER, null)
+    }
+
+    private fun fixMojibake(raw: String): String {
+        if (raw.any { it.code > 0x3000 }) return raw
