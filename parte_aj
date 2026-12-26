@@ -1,9 +1,0 @@
-    fun loadCurrentVoicebank(context: Context): VoicebankInfo? {
-        val activeName = getActiveFolderName(context)
-        if (activeName != null) loadVoicebankFromDir(File(getRootDir(context), activeName))?.let { return it }
-        val first = listSavedVoicebanks(context).firstOrNull()
-        if (first != null) setActiveFolderName(context, first.folder.name)
-        return first
-    }
-}
-

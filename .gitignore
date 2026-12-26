@@ -11,3 +11,6 @@ local.properties
 *.mp3
 *.ogg
 *.zip
+
+codigo_vocadroid*.txt
+parte_*
